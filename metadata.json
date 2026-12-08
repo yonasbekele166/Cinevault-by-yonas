@@ -1,0 +1,6 @@
+{
+  "name": "CineVault",
+  "description": "Dark cinema movie and TV series streaming app with TMDb metadata, multi-server playback, built-in ad blocker, and Skip Intro.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

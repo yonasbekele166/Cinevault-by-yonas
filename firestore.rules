@@ -1,0 +1,134 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidWatchlistItem(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.userId == request.auth.uid &&
+             data.tmdbId is int && data.tmdbId > 0 &&
+             data.mediaType is string && (data.mediaType == 'movie' || data.mediaType == 'tv') &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             (!('posterPath' in data) || (data.posterPath is string && data.posterPath.size() <= 300)) &&
+             (!('backdropPath' in data) || (data.backdropPath is string && data.backdropPath.size() <= 300)) &&
+             (!('voteAverage' in data) || (data.voteAverage is number && data.voteAverage >= 0.0 && data.voteAverage <= 10.0)) &&
+             (!('releaseYear' in data) || (data.releaseYear is string && data.releaseYear.size() <= 10)) &&
+             (!('overview' in data) || (data.overview is string && data.overview.size() <= 2000));
+    }
+
+    function isValidContinueWatchingItem(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.userId == request.auth.uid &&
+             data.tmdbId is int && data.tmdbId > 0 &&
+             (!('imdbId' in data) || (data.imdbId is string && data.imdbId.size() <= 30)) &&
+             data.mediaType is string && (data.mediaType == 'movie' || data.mediaType == 'tv') &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             (!('posterPath' in data) || (data.posterPath is string && data.posterPath.size() <= 300)) &&
+             (!('backdropPath' in data) || (data.backdropPath is string && data.backdropPath.size() <= 300)) &&
+             data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 1000 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 10000 &&
+             (!('episodeTitle' in data) || (data.episodeTitle is string && data.episodeTitle.size() <= 200)) &&
+             data.preferredServerId is string && data.preferredServerId.size() >= 1 && data.preferredServerId.size() <= 64 &&
+             data.progressSeconds is int && data.progressSeconds >= 0 && data.progressSeconds <= 86400 &&
+             data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400;
+    }
+
+    match /users/{userId}/watchlist/{itemId} {
+      allow get: if isOwner(userId) && isValidId(itemId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(itemId) &&
+                       incoming().keys().hasAll(['userId', 'tmdbId', 'mediaType', 'title', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'tmdbId', 'mediaType', 'title',
+                         'posterPath', 'backdropPath', 'voteAverage', 'releaseYear', 'overview',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidWatchlistItem(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(itemId) &&
+                       isValidWatchlistItem(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().tmdbId == existing().tmdbId &&
+                       incoming().mediaType == existing().mediaType &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'posterPath', 'backdropPath', 'voteAverage', 'releaseYear', 'overview', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(itemId);
+    }
+
+    match /users/{userId}/continue_watching/{itemId} {
+      allow get: if isOwner(userId) && isValidId(itemId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(itemId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'tmdbId', 'mediaType', 'title',
+                         'seasonNumber', 'episodeNumber', 'preferredServerId',
+                         'progressSeconds', 'durationSeconds', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'tmdbId', 'imdbId', 'mediaType', 'title',
+                         'posterPath', 'backdropPath', 'seasonNumber', 'episodeNumber',
+                         'episodeTitle', 'preferredServerId', 'progressSeconds', 'durationSeconds',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidContinueWatchingItem(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(itemId) &&
+                       isValidContinueWatchingItem(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().tmdbId == existing().tmdbId &&
+                       incoming().mediaType == existing().mediaType &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'imdbId', 'title', 'posterPath', 'backdropPath',
+                         'seasonNumber', 'episodeNumber', 'episodeTitle',
+                         'preferredServerId', 'progressSeconds', 'durationSeconds', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(itemId);
+    }
+  }
+}

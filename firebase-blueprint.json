@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "A movie or TV series saved to a user's personal watchlist.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "tmdbId": {
+          "type": "integer",
+          "description": "TMDb media identifier."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["movie", "tv"],
+          "description": "Media type."
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the movie or series."
+        },
+        "posterPath": {
+          "type": "string",
+          "description": "Relative TMDb poster image path."
+        },
+        "backdropPath": {
+          "type": "string",
+          "description": "Relative TMDb backdrop image path."
+        },
+        "voteAverage": {
+          "type": "number",
+          "description": "TMDb average rating out of 10."
+        },
+        "releaseYear": {
+          "type": "string",
+          "description": "Four-digit release or first air year."
+        },
+        "overview": {
+          "type": "string",
+          "description": "Short synopsis."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "tmdbId", "mediaType", "title", "createdAt", "updatedAt"]
+    },
+    "ContinueWatchingItem": {
+      "title": "ContinueWatchingItem",
+      "description": "Tracks the user's playback progress, season, episode, and preferred streaming server.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "tmdbId": {
+          "type": "integer",
+          "description": "TMDb media identifier."
+        },
+        "imdbId": {
+          "type": "string",
+          "description": "Optional IMDb identifier (e.g. tt0137523)."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["movie", "tv"],
+          "description": "Media type."
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the movie or series."
+        },
+        "posterPath": {
+          "type": "string",
+          "description": "Relative TMDb poster path."
+        },
+        "backdropPath": {
+          "type": "string",
+          "description": "Relative TMDb backdrop path."
+        },
+        "seasonNumber": {
+          "type": "integer",
+          "description": "Current season number (0 for movies)."
+        },
+        "episodeNumber": {
+          "type": "integer",
+          "description": "Current episode number (0 for movies)."
+        },
+        "episodeTitle": {
+          "type": "string",
+          "description": "Current episode title if applicable."
+        },
+        "preferredServerId": {
+          "type": "string",
+          "description": "Preferred streaming provider ID."
+        },
+        "progressSeconds": {
+          "type": "integer",
+          "description": "Elapsed watch position in seconds."
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "description": "Estimated total duration in seconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "tmdbId",
+        "mediaType",
+        "title",
+        "seasonNumber",
+        "episodeNumber",
+        "preferredServerId",
+        "progressSeconds",
+        "durationSeconds",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/watchlist/{itemId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "User's personal watchlist items."
+    },
+    "/users/{userId}/continue_watching/{itemId}": {
+      "schema": { "$ref": "#/entities/ContinueWatchingItem" },
+      "description": "User's continue watching history and preferred streaming server."
+    }
+  }
+}
