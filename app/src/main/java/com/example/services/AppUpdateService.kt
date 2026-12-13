@@ -43,7 +43,7 @@ object AppUpdateService {
         OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(7, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
     }
@@ -120,6 +120,8 @@ object AppUpdateService {
 
         val supportContact = firstNonBlankString(
             json,
+            "supportContact",
+            "support_contact",
             "telegram",
             "telegramUrl",
             "supportUrl",
@@ -177,11 +179,15 @@ object AppUpdateService {
         val trimmed = rawContact.trim()
         if (trimmed.isEmpty()) return null
         if (isValidWebUrl(trimmed)) return trimmed
+        if (trimmed.startsWith("mailto:", ignoreCase = true)) return trimmed
         if (trimmed.startsWith("@") && trimmed.length > 1) {
             return "https://t.me/${trimmed.removePrefix("@")}"
         }
         if (trimmed.startsWith("t.me/", ignoreCase = true)) {
             return "https://$trimmed"
+        }
+        if ('@' in trimmed && '.' in trimmed.substringAfter('@') && ' ' !in trimmed) {
+            return "mailto:$trimmed"
         }
         return null
     }

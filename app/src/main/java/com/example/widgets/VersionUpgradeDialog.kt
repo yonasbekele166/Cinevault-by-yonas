@@ -328,8 +328,9 @@ fun VersionUpgradeDialog(
 }
 
 private fun openExternalUrl(context: Context, url: String) {
-    if (!AppUpdateService.isValidWebUrl(url)) {
-        Toast.makeText(context, "Invalid download link.", Toast.LENGTH_SHORT).show()
+    val isAllowed = AppUpdateService.isValidWebUrl(url) || url.trim().lowercase().startsWith("mailto:")
+    if (!isAllowed) {
+        Toast.makeText(context, "Invalid link.", Toast.LENGTH_SHORT).show()
         return
     }
     runCatching {
@@ -338,6 +339,6 @@ private fun openExternalUrl(context: Context, url: String) {
         }
         context.startActivity(intent)
     }.onFailure {
-        Toast.makeText(context, "No browser app available to open update link.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "No app available to open this link.", Toast.LENGTH_SHORT).show()
     }
 }

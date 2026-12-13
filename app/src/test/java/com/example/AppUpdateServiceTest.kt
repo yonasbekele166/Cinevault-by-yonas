@@ -53,5 +53,27 @@ class AppUpdateServiceTest {
                 "1.0"
             )
         )
+
+        val versionJsonPayload = """
+            {
+              "latestVersion": "1.0.2",
+              "forceUpdate": false,
+              "downloadUrl": "https://github.com/yonasbekele166/Cinevault-by-yonas/releases/latest/download/app-release.apk",
+              "changelog": [
+                "Improved video streaming & offline subtitles",
+                "Bug fixes and performance improvements"
+              ],
+              "supportContact": "support@cinevault.app"
+            }
+        """.trimIndent()
+        val parsedSupport = AppUpdateService.parseVersionJson(versionJsonPayload, "1.0.1")
+        assertNotNull(parsedSupport)
+        assertEquals("V1.0.1", parsedSupport?.currentDisplayVersion)
+        assertEquals("V1.0.2", parsedSupport?.latestDisplayVersion)
+        assertEquals("support@cinevault.app", parsedSupport?.supportContact)
+        assertEquals(
+            "mailto:support@cinevault.app",
+            AppUpdateService.resolveSupportLaunchUrl(parsedSupport?.supportContact.orEmpty())
+        )
     }
 }
