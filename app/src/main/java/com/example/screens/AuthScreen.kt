@@ -155,8 +155,8 @@ fun AuthScreen(
                 FeatureRow(
                     icon = Icons.Filled.Dns,
                     tint = CinemaGold,
-                    title = "7 Swappable Stream Servers",
-                    subtitle = "VidLink, VidFast, Embed.su, AutoEmbed, 2Embed & more"
+                    title = "4 Swappable Stream Servers",
+                    subtitle = "VidLink, VidFast, VidCore & CineSrc"
                 )
                 FeatureRow(
                     icon = Icons.Filled.Shield,

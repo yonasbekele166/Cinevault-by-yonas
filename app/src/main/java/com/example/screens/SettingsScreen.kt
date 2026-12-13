@@ -19,12 +19,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -51,6 +54,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.config.StreamProviders
 import com.example.models.PlayerSettings
 import com.example.models.StreamQuality
+import com.example.services.AppUpdateService
 import com.example.services.AuthService
 import com.example.services.CinemaViewModel
 import com.example.ui.theme.CinemaCard
@@ -315,6 +319,64 @@ fun SettingsScreen(
             }
         }
 
+        // Volume & Dialogue Boost Card
+        item(key = "volume_boost") {
+            Surface(
+                color = CinemaCard,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = if (settings.isVolumeBoosted) CinemaGold else CinemaCrimson
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Volume & Dialogue Boost",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White
+                            )
+                            Text(
+                                text = if (settings.isVolumeBoosted) {
+                                    "Boosted to ${settings.volumeBoostPercent}% for clearer dialogue"
+                                } else {
+                                    "Normal 100% audio output"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        PlayerSettings.VOLUME_BOOST_PRESETS.forEach { pct ->
+                            FilterChip(
+                                selected = settings.volumeBoostPercent == pct,
+                                onClick = { viewModel.setVolumeBoostPercent(pct) },
+                                label = {
+                                    Text(if (pct == 100) "100% Normal" else "$pct%")
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = if (pct > 100) CinemaGold else CinemaCrimson,
+                                    selectedLabelColor = if (pct > 100) CinemaObsidian else Color.White,
+                                    containerColor = CinemaObsidian,
+                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag("settings_volume_boost_$pct")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Streaming Providers & Auto Fallback
         item(key = "servers") {
             Surface(
@@ -410,6 +472,59 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // App Version & Manual Update Check Card
+        item(key = "app_version") {
+            val installedVersion = remember(context) {
+                AppUpdateService.formatDisplayVersion(AppUpdateService.getInstalledVersion(context))
+            }
+            Surface(
+                color = CinemaCard,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SystemUpdate,
+                            contentDescription = null,
+                            tint = CinemaGold
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "CineVault $installedVersion",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Check GitHub for newer APK releases.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Button(
+                        onClick = { viewModel.checkForAppUpdate(context, manual = true) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CinemaCrimson,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("settings_check_updates_button")
+                    ) {
+                        Text("Check Updates")
                     }
                 }
             }

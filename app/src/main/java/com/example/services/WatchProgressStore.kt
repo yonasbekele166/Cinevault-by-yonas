@@ -2,6 +2,7 @@ package com.example.services
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.config.StreamProviders
 import com.example.models.MediaType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -94,7 +95,7 @@ class WatchProgressStore(
             seasonNumber = safeSeason,
             episodeNumber = safeEpisode,
             episodeTitle = episodeTitle,
-            preferredServerId = preferredServerId,
+            preferredServerId = StreamProviders.normalizeId(preferredServerId),
             progressSeconds = safeProgress,
             durationSeconds = safeDuration,
             lastWatchedAtMs = now
@@ -169,7 +170,7 @@ class WatchProgressStore(
                     seasonNumber = obj.optInt("seasonNumber", 0),
                     episodeNumber = obj.optInt("episodeNumber", 0),
                     episodeTitle = obj.optString("episodeTitle").takeIf { it.isNotBlank() },
-                    preferredServerId = obj.optString("preferredServerId", "vidlink"),
+                    preferredServerId = StreamProviders.normalizeId(obj.optString("preferredServerId", "vidlink")),
                     progressSeconds = obj.optLong("progressSeconds", 0L),
                     durationSeconds = obj.optLong("durationSeconds", 0L),
                     lastWatchedAtMs = obj.optLong("lastWatchedAtMs", 0L)

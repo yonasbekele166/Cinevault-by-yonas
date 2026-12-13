@@ -100,7 +100,8 @@ class AdBlockerEngine {
 
     private fun isProviderHost(host: String, provider: StreamProvider): Boolean {
         return provider.allowedMediaHosts.any { allowed ->
-            host == allowed.lowercase() || host.endsWith(".${allowed.lowercase()}")
+            val lower = allowed.lowercase()
+            host == lower || host.endsWith(".$lower")
         }
     }
 
@@ -309,9 +310,10 @@ class AdBlockerEngine {
                   }
                 }
                 var t = Math.floor(best.currentTime || 0);
+                var ms = Math.floor((best.currentTime || 0) * 1000);
                 var d = (!isNaN(best.duration) && isFinite(best.duration)) ? Math.floor(best.duration) : 0;
                 var p = Boolean(best.paused);
-                return JSON.stringify({ t: t, d: d, p: p });
+                return JSON.stringify({ t: t, ms: ms, d: d, p: p });
               } catch (e) {
                 return 'none';
               }
@@ -418,5 +420,75 @@ class AdBlockerEngine {
               }
             })();
         """.trimIndent()
+
+        fun buildAudioBoostJs(boostPercent: Int): String {
+            val clamped = boostPercent.coerceIn(100, 200)
+            val gainValue = clamped / 100.0
+            return """
+                (function() {
+                  try {
+                    var targetGain = $gainValue;
+                    var isBoosted = $clamped > 100;
+                    var resultMode = 'none';
+                    function processWindow(win) {
+                      try {
+                        var doc = win.document;
+                        if (!doc) return;
+                        var mediaList = doc.querySelectorAll('video, audio');
+                        mediaList.forEach(function(el) {
+                          try {
+                            el.volume = 1.0;
+                            if (isBoosted && el.muted) {
+                              el.muted = false;
+                            }
+                            if (resultMode === 'none') resultMode = 'volume_maxed';
+                            var src = el.currentSrc || el.src || '';
+                            var canWebAudio = false;
+                            try {
+                              if (el.crossOrigin === 'anonymous') {
+                                canWebAudio = true;
+                              } else if (src) {
+                                var parsed = new URL(src, win.location.href);
+                                if (parsed.protocol === 'blob:' || parsed.origin === win.location.origin) {
+                                  canWebAudio = true;
+                                }
+                              }
+                            } catch (e) {}
+                            if (canWebAudio && (win.AudioContext || win.webkitAudioContext)) {
+                              if (!el.__cineVaultAudioCtx) {
+                                var Ctx = win.AudioContext || win.webkitAudioContext;
+                                var ctx = new Ctx();
+                                var source = ctx.createMediaElementSource(el);
+                                var gainNode = ctx.createGain();
+                                source.connect(gainNode);
+                                gainNode.connect(ctx.destination);
+                                el.__cineVaultAudioCtx = ctx;
+                                el.__cineVaultGainNode = gainNode;
+                              }
+                              if (el.__cineVaultAudioCtx && el.__cineVaultAudioCtx.state === 'suspended') {
+                                el.__cineVaultAudioCtx.resume().catch(function() {});
+                              }
+                              if (el.__cineVaultGainNode) {
+                                el.__cineVaultGainNode.gain.value = targetGain;
+                                resultMode = 'gain_applied';
+                              }
+                            }
+                          } catch (e) {}
+                        });
+                        doc.querySelectorAll('iframe').forEach(function(fr) {
+                          try {
+                            if (fr.contentWindow) processWindow(fr.contentWindow);
+                          } catch (e) {}
+                        });
+                      } catch (e) {}
+                    }
+                    processWindow(window);
+                    return resultMode;
+                  } catch (e) {
+                    return 'err';
+                  }
+                })();
+            """.trimIndent()
+        }
     }
 }

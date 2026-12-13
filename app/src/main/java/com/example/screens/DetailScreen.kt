@@ -29,7 +29,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -67,6 +70,8 @@ import coil.compose.AsyncImage
 import com.example.config.TmdbConfig
 import com.example.models.CastMember
 import com.example.models.ContinueWatchingItem
+import com.example.models.DownloadItem
+import com.example.models.DownloadStatus
 import com.example.models.Episode
 import com.example.models.MediaType
 import com.example.models.SeasonDetail
@@ -79,9 +84,11 @@ import com.example.services.formatDurationTimestamp
 import com.example.ui.theme.CinemaCard
 import com.example.ui.theme.CinemaCardElevated
 import com.example.ui.theme.CinemaCrimson
+import com.example.ui.theme.CinemaEmerald
 import com.example.ui.theme.CinemaGold
 import com.example.ui.theme.CinemaObsidian
 import com.example.ui.theme.CinemaSurface
+import com.example.widgets.DownloadQualitySheet
 import com.example.widgets.EpisodeRowCard
 import com.example.widgets.TmdbKeyMissingBanner
 import com.example.widgets.TrailerPlayerDialog
@@ -105,13 +112,15 @@ fun DetailScreen(
         episodeTitle: String?,
         preferredServerId: String?,
         progressSeconds: Long
-    ) -> Unit
+    ) -> Unit,
+    onPlayOffline: (downloadId: String) -> Unit
 ) {
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val seasonState by viewModel.seasonState.collectAsStateWithLifecycle()
     val watchlistState by viewModel.watchlistState.collectAsStateWithLifecycle()
     val continueState by viewModel.continueWatchingState.collectAsStateWithLifecycle()
     val localProgressMap by viewModel.localProgressMap.collectAsStateWithLifecycle()
+    val downloads by viewModel.downloadsState.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
 
     val docKey = "${mediaType.apiValue}_$mediaId"
@@ -139,6 +148,19 @@ fun DetailScreen(
     }
     var userPickedSeason by remember(mediaId) { mutableStateOf(false) }
     var showTrailerKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var downloadSheetTarget by remember { mutableStateOf<DownloadTarget?>(null) }
+
+    fun handleDownloadAction(target: DownloadTarget, existing: DownloadItem?) {
+        when {
+            existing?.isPlayableOffline == true -> onPlayOffline(existing.id)
+            existing?.status == DownloadStatus.DOWNLOADING ||
+                existing?.status == DownloadStatus.RESOLVING ||
+                existing?.status == DownloadStatus.QUEUED -> viewModel.pauseDownload(existing.id)
+            existing?.status == DownloadStatus.PAUSED -> viewModel.resumeDownload(existing.id)
+            existing?.status == DownloadStatus.FAILED -> viewModel.retryDownload(existing.id)
+            else -> downloadSheetTarget = target
+        }
+    }
 
     LaunchedEffect(mediaType, mediaId) {
         viewModel.loadMediaDetail(
@@ -186,10 +208,13 @@ fun DetailScreen(
                 when (val data = state.data) {
                     is MediaDetailData.Movie -> {
                         val movie = data.detail
+                        val movieDownloadId = DownloadItem.idFor(MediaType.MOVIE, movie.id)
+                        val movieDownload = downloads.firstOrNull { it.id == movieDownloadId }
                         MovieDetailContent(
                             movie = movie,
                             inWatchlist = inWatchlist,
                             savedSeconds = effectiveSavedSeconds,
+                            downloadItem = movieDownload,
                             onPlayClick = { fromBeginning ->
                                 onPlayStream(
                                     MediaType.MOVIE,
@@ -203,6 +228,20 @@ fun DetailScreen(
                                     null,
                                     effectivePreferredServer,
                                     if (fromBeginning) 0L else effectiveSavedSeconds
+                                )
+                            },
+                            onDownloadClick = {
+                                handleDownloadAction(
+                                    DownloadTarget(
+                                        mediaType = MediaType.MOVIE,
+                                        tmdbId = movie.id,
+                                        imdbId = movie.externalIds?.imdbId,
+                                        title = movie.title,
+                                        subtitle = movie.releaseYear.ifBlank { "Movie" },
+                                        posterPath = movie.posterPath,
+                                        backdropPath = movie.backdropPath
+                                    ),
+                                    movieDownload
                                 )
                             },
                             onTrailerClick = {
@@ -252,6 +291,7 @@ fun DetailScreen(
                             savedSeconds = effectiveSavedSeconds,
                             savedEpisodeTitle = savedProgress?.episodeTitle ?: localLatestProgress?.episodeTitle,
                             localProgressMap = localProgressMap,
+                            downloads = downloads,
                             onRetrySeason = { viewModel.loadSeasonEpisodes(tv.id, selectedSeasonNumber) },
                             onSelectSeason = { seasonNum ->
                                 userPickedSeason = true
@@ -284,6 +324,25 @@ fun DetailScreen(
                                     ep.name,
                                     epSaved?.preferredServerId ?: effectivePreferredServer,
                                     resumeSec
+                                )
+                            },
+                            onDownloadEpisode = { seasonNum, ep ->
+                                val epId = DownloadItem.idFor(MediaType.TV, tv.id, seasonNum, ep.episodeNumber)
+                                val existing = downloads.firstOrNull { it.id == epId }
+                                handleDownloadAction(
+                                    DownloadTarget(
+                                        mediaType = MediaType.TV,
+                                        tmdbId = tv.id,
+                                        imdbId = tv.externalIds?.imdbId,
+                                        title = tv.name,
+                                        subtitle = "S${seasonNum.toString().padStart(2, '0')}E${ep.episodeNumber.toString().padStart(2, '0')} • ${ep.name}",
+                                        posterPath = tv.posterPath,
+                                        backdropPath = tv.backdropPath,
+                                        seasonNumber = seasonNum,
+                                        episodeNumber = ep.episodeNumber,
+                                        episodeTitle = ep.name
+                                    ),
+                                    existing
                                 )
                             },
                             onResumeOrStartClick = { episodes, fromBeginning ->
@@ -365,14 +424,60 @@ fun DetailScreen(
             onDismiss = { showTrailerKey = null }
         )
     }
+
+    downloadSheetTarget?.let { target ->
+        val mediaKey = DownloadItem.idFor(
+            target.mediaType,
+            target.tmdbId,
+            target.seasonNumber,
+            target.episodeNumber
+        )
+        DownloadQualitySheet(
+            title = target.title,
+            subtitle = target.subtitle,
+            initialProviderId = effectivePreferredServer,
+            hasCachedStream = viewModel.getCapturedStream(mediaKey) != null,
+            onStartDownload = { quality, providerId ->
+                viewModel.startDownload(
+                    mediaType = target.mediaType,
+                    tmdbId = target.tmdbId,
+                    imdbId = target.imdbId,
+                    title = target.title,
+                    posterPath = target.posterPath,
+                    backdropPath = target.backdropPath,
+                    seasonNumber = target.seasonNumber,
+                    episodeNumber = target.episodeNumber,
+                    episodeTitle = target.episodeTitle,
+                    quality = quality,
+                    preferredProviderId = providerId
+                )
+            },
+            onDismiss = { downloadSheetTarget = null }
+        )
+    }
 }
+
+private data class DownloadTarget(
+    val mediaType: MediaType,
+    val tmdbId: Int,
+    val imdbId: String?,
+    val title: String,
+    val subtitle: String,
+    val posterPath: String?,
+    val backdropPath: String?,
+    val seasonNumber: Int = 0,
+    val episodeNumber: Int = 0,
+    val episodeTitle: String? = null
+)
 
 @Composable
 private fun MovieDetailContent(
     movie: com.example.models.MovieDetail,
     inWatchlist: Boolean,
     savedSeconds: Long,
+    downloadItem: DownloadItem?,
     onPlayClick: (fromBeginning: Boolean) -> Unit,
+    onDownloadClick: () -> Unit,
     onTrailerClick: () -> Unit,
     onToggleWatchlist: () -> Unit
 ) {
@@ -403,11 +508,14 @@ private fun MovieDetailContent(
             }
             DetailActionRow(
                 playLabel = playLabel,
+                downloadDefaultLabel = "Download Movie",
+                downloadItem = downloadItem,
                 showStartFromBeginning = savedSeconds >= 10L,
                 hasTrailer = movie.primaryTrailerKey != null,
                 inWatchlist = inWatchlist,
                 onPlayClick = { onPlayClick(false) },
                 onStartFromBeginningClick = { onPlayClick(true) },
+                onDownloadClick = onDownloadClick,
                 onTrailerClick = onTrailerClick,
                 onToggleWatchlist = onToggleWatchlist
             )
@@ -440,9 +548,11 @@ private fun TvDetailContent(
     savedSeconds: Long,
     savedEpisodeTitle: String?,
     localProgressMap: Map<String, LocalWatchProgress>,
+    downloads: List<DownloadItem>,
     onRetrySeason: () -> Unit,
     onSelectSeason: (Int) -> Unit,
     onPlayEpisode: (Int, Episode) -> Unit,
+    onDownloadEpisode: (Int, Episode) -> Unit,
     onResumeOrStartClick: (List<Episode>, Boolean) -> Unit,
     onTrailerClick: () -> Unit,
     onToggleWatchlist: () -> Unit
@@ -473,6 +583,18 @@ private fun TvDetailContent(
 
         item(key = "actions") {
             val hasResume = savedSeason > 0 && savedEpisode > 0
+            val targetSeason = if (hasResume) savedSeason else selectedSeasonNumber
+            val targetEpNum = if (hasResume) savedEpisode else episodes.firstOrNull()?.episodeNumber ?: 1
+            val targetEp = episodes.firstOrNull { it.episodeNumber == targetEpNum }
+                ?: Episode(
+                    id = 0,
+                    episodeNumber = targetEpNum,
+                    seasonNumber = targetSeason,
+                    name = savedEpisodeTitle ?: "Episode $targetEpNum"
+                )
+            val targetDownloadId = DownloadItem.idFor(MediaType.TV, tv.id, targetSeason, targetEpNum)
+            val targetDownload = downloads.firstOrNull { it.id == targetDownloadId }
+
             val playLabel = if (hasResume) {
                 val timePart = if (savedSeconds >= 10L) " • ${formatDurationTimestamp(savedSeconds)}" else ""
                 "Resume S$savedSeason E$savedEpisode$timePart"
@@ -481,11 +603,14 @@ private fun TvDetailContent(
             }
             DetailActionRow(
                 playLabel = playLabel,
+                downloadDefaultLabel = "Download S$targetSeason E$targetEpNum",
+                downloadItem = targetDownload,
                 showStartFromBeginning = hasResume && savedSeconds >= 10L,
                 hasTrailer = tv.primaryTrailerKey != null,
                 inWatchlist = inWatchlist,
                 onPlayClick = { onResumeOrStartClick(episodes, false) },
                 onStartFromBeginningClick = { onResumeOrStartClick(episodes, true) },
+                onDownloadClick = { onDownloadEpisode(targetSeason, targetEp) },
                 onTrailerClick = onTrailerClick,
                 onToggleWatchlist = onToggleWatchlist
             )
@@ -630,12 +755,21 @@ private fun TvDetailContent(
                             episode.episodeNumber
                         )
                     ]
+                    val epDownloadId = DownloadItem.idFor(
+                        MediaType.TV,
+                        tv.id,
+                        episode.seasonNumber,
+                        episode.episodeNumber
+                    )
+                    val epDownload = downloads.firstOrNull { it.id == epDownloadId }
                     EpisodeRowCard(
                         episode = episode,
                         isActive = isActive,
                         savedProgressSeconds = epProgress?.progressSeconds ?: 0L,
                         savedDurationSeconds = epProgress?.durationSeconds ?: 0L,
+                        downloadItem = epDownload,
                         onPlayClick = { onPlayEpisode(selectedSeasonNumber, episode) },
+                        onDownloadClick = { onDownloadEpisode(selectedSeasonNumber, episode) },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)
                     )
                 }
@@ -750,11 +884,14 @@ private fun DetailBackdropHeader(
 @Composable
 private fun DetailActionRow(
     playLabel: String,
+    downloadDefaultLabel: String,
+    downloadItem: DownloadItem?,
     showStartFromBeginning: Boolean,
     hasTrailer: Boolean,
     inWatchlist: Boolean,
     onPlayClick: () -> Unit,
     onStartFromBeginningClick: () -> Unit,
+    onDownloadClick: () -> Unit,
     onTrailerClick: () -> Unit,
     onToggleWatchlist: () -> Unit
 ) {
@@ -779,6 +916,55 @@ private fun DetailActionRow(
             Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text(text = playLabel, fontWeight = FontWeight.Bold)
+        }
+
+        // Offline Download Action Button
+        val downloadLabel = when (downloadItem?.status) {
+            DownloadStatus.COMPLETED -> "Downloaded (${downloadItem.formattedSize}) • Play Offline"
+            DownloadStatus.RESOLVING -> "Finding stream..."
+            DownloadStatus.QUEUED -> "Queued for download..."
+            DownloadStatus.DOWNLOADING -> "Downloading ${downloadItem.progressPercent}% • Tap to Pause"
+            DownloadStatus.PAUSED -> "Paused (${downloadItem.progressPercent}%) • Tap to Resume"
+            DownloadStatus.FAILED -> "Download Failed • Tap to Retry"
+            null -> downloadDefaultLabel
+        }
+        val downloadIcon = when (downloadItem?.status) {
+            DownloadStatus.COMPLETED -> Icons.Filled.DownloadDone
+            DownloadStatus.DOWNLOADING, DownloadStatus.RESOLVING, DownloadStatus.QUEUED -> Icons.Filled.Pause
+            DownloadStatus.PAUSED -> Icons.Filled.PlayArrow
+            DownloadStatus.FAILED -> Icons.Filled.Refresh
+            null -> Icons.Filled.Download
+        }
+        val downloadTint = when (downloadItem?.status) {
+            DownloadStatus.COMPLETED -> CinemaEmerald
+            DownloadStatus.PAUSED -> CinemaGold
+            DownloadStatus.FAILED -> CinemaCrimson
+            else -> Color.White
+        }
+        OutlinedButton(
+            onClick = onDownloadClick,
+            border = BorderStroke(
+                1.dp,
+                if (downloadItem?.status == DownloadStatus.COMPLETED) CinemaEmerald else CinemaCardElevated
+            ),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = CinemaCard,
+                contentColor = Color.White
+            ),
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("detail_download_button")
+        ) {
+            Icon(imageVector = downloadIcon, contentDescription = null, tint = downloadTint)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = downloadLabel,
+                color = downloadTint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         if (showStartFromBeginning) {

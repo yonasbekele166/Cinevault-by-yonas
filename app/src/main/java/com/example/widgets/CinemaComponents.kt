@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,12 +29,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +68,8 @@ import com.example.config.StreamProvider
 import com.example.config.StreamProviders
 import com.example.config.TmdbConfig
 import com.example.models.ContinueWatchingItem
+import com.example.models.DownloadItem
+import com.example.models.DownloadStatus
 import com.example.models.Episode
 import com.example.models.TmdbMediaItem
 import com.example.ui.theme.CinemaCard
@@ -275,7 +283,9 @@ fun EpisodeRowCard(
     isActive: Boolean = false,
     savedProgressSeconds: Long = 0L,
     savedDurationSeconds: Long = 0L,
+    downloadItem: DownloadItem? = null,
     onPlayClick: () -> Unit,
+    onDownloadClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -380,6 +390,62 @@ fun EpisodeRowCard(
                     )
                 }
             }
+            if (onDownloadClick != null) {
+                IconButton(
+                    onClick = onDownloadClick,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("episode_download_${episode.seasonNumber}_${episode.episodeNumber}")
+                ) {
+                    when (downloadItem?.status) {
+                        DownloadStatus.COMPLETED -> {
+                            Icon(
+                                imageVector = Icons.Filled.DownloadDone,
+                                contentDescription = "Downloaded Episode ${episode.episodeNumber}",
+                                tint = CinemaEmerald
+                            )
+                        }
+                        DownloadStatus.RESOLVING, DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> {
+                            Box(contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(
+                                    progress = { (downloadItem.progressPercent / 100f).coerceIn(0.05f, 1f) },
+                                    strokeWidth = 2.5.dp,
+                                    color = CinemaCrimson,
+                                    trackColor = Color.White.copy(alpha = 0.2f),
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.Pause,
+                                    contentDescription = "Pause episode download",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+                        DownloadStatus.PAUSED -> {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Resume episode download",
+                                tint = CinemaGold
+                            )
+                        }
+                        DownloadStatus.FAILED -> {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Retry episode download",
+                                tint = CinemaCrimson
+                            )
+                        }
+                        null -> {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = "Download Episode ${episode.episodeNumber}",
+                                tint = Color.White.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -461,7 +527,9 @@ fun ServerSwitcherSheet(
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 8.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
             ) {
                 items(StreamProviders.providers, key = { it.id }) { provider ->
                     val isSelected = provider.id == activeProvider.id
@@ -483,7 +551,7 @@ fun ServerSwitcherSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = provider.name,

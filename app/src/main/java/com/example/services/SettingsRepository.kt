@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.config.StreamProviders
 import com.example.models.PlayerSettings
 import com.example.models.StreamQuality
 import kotlinx.coroutines.flow.Flow
@@ -25,16 +26,20 @@ class SettingsRepository(private val context: Context) {
         val AUTO_FALLBACK_SERVER = booleanPreferencesKey("auto_fallback_server")
         val TOTAL_ADS_BLOCKED = intPreferencesKey("total_ads_blocked")
         val PREFERRED_QUALITY_ID = stringPreferencesKey("preferred_stream_quality")
+        val VOLUME_BOOST_PERCENT = intPreferencesKey("volume_boost_percent")
     }
 
     val settingsFlow: Flow<PlayerSettings> = context.playerSettingsDataStore.data.map { prefs ->
         PlayerSettings(
             adBlockerEnabled = prefs[Keys.AD_BLOCKER_ENABLED] ?: true,
             skipIntroSeconds = prefs[Keys.SKIP_INTRO_SECONDS] ?: 85,
-            defaultServerId = prefs[Keys.DEFAULT_SERVER_ID] ?: "vidlink",
+            defaultServerId = StreamProviders.normalizeId(prefs[Keys.DEFAULT_SERVER_ID]),
             autoFallbackServer = prefs[Keys.AUTO_FALLBACK_SERVER] ?: true,
             totalAdsBlocked = prefs[Keys.TOTAL_ADS_BLOCKED] ?: 0,
-            preferredQualityId = prefs[Keys.PREFERRED_QUALITY_ID] ?: StreamQuality.AUTO.id
+            preferredQualityId = prefs[Keys.PREFERRED_QUALITY_ID] ?: StreamQuality.AUTO.id,
+            volumeBoostPercent = PlayerSettings.clampVolumeBoost(
+                prefs[Keys.VOLUME_BOOST_PERCENT] ?: PlayerSettings.DEFAULT_VOLUME_BOOST
+            )
         )
     }
 
@@ -47,7 +52,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setDefaultServerId(serverId: String) {
-        context.playerSettingsDataStore.edit { it[Keys.DEFAULT_SERVER_ID] = serverId }
+        val normalized = StreamProviders.normalizeId(serverId)
+        context.playerSettingsDataStore.edit { it[Keys.DEFAULT_SERVER_ID] = normalized }
     }
 
     suspend fun setAutoFallbackServer(enabled: Boolean) {
@@ -57,6 +63,11 @@ class SettingsRepository(private val context: Context) {
     suspend fun setPreferredQualityId(qualityId: String) {
         val valid = StreamQuality.fromId(qualityId).id
         context.playerSettingsDataStore.edit { it[Keys.PREFERRED_QUALITY_ID] = valid }
+    }
+
+    suspend fun setVolumeBoostPercent(percent: Int) {
+        val clamped = PlayerSettings.clampVolumeBoost(percent)
+        context.playerSettingsDataStore.edit { it[Keys.VOLUME_BOOST_PERCENT] = clamped }
     }
 
     suspend fun addBlockedAdsCount(delta: Int) {

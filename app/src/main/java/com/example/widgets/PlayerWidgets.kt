@@ -3,6 +3,7 @@ package com.example.widgets
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,21 +19,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.outlined.ClosedCaptionOff
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -41,6 +49,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,7 +64,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.models.DownloadStatus
+import com.example.models.PlayerSettings
 import com.example.models.StreamQuality
+import com.example.services.AudioBoostMath
 import com.example.services.NetworkSpeedSnapshot
 import com.example.services.formatDurationTimestamp
 import com.example.ui.theme.CinemaCard
@@ -81,6 +94,14 @@ fun PlayerTopBar(
     onOpenServerSheet: () -> Unit,
     onToggleLock: () -> Unit,
     onToggleFullscreen: () -> Unit,
+    downloadStatus: DownloadStatus? = null,
+    downloadProgress: Int = 0,
+    onDownloadClick: (() -> Unit)? = null,
+    ccActive: Boolean = false,
+    hasSubtitles: Boolean = false,
+    onOpenSubtitlesClick: (() -> Unit)? = null,
+    volumeBoostPercent: Int = PlayerSettings.DEFAULT_VOLUME_BOOST,
+    onOpenVolumeBoostClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -202,6 +223,135 @@ fun PlayerTopBar(
                     color = Color.White,
                     maxLines = 1
                 )
+            }
+        }
+
+        if (onDownloadClick != null) {
+            IconButton(
+                onClick = onDownloadClick,
+                modifier = Modifier.testTag("player_topbar_download_button")
+            ) {
+                when (downloadStatus) {
+                    DownloadStatus.COMPLETED -> {
+                        Icon(
+                            imageVector = Icons.Filled.DownloadDone,
+                            contentDescription = "Downloaded for offline viewing",
+                            tint = CinemaEmerald
+                        )
+                    }
+                    DownloadStatus.DOWNLOADING,
+                    DownloadStatus.RESOLVING,
+                    DownloadStatus.QUEUED -> {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (downloadStatus == DownloadStatus.DOWNLOADING && downloadProgress > 0) {
+                                CircularProgressIndicator(
+                                    progress = { (downloadProgress / 100f).coerceIn(0f, 1f) },
+                                    strokeWidth = 2.dp,
+                                    color = CinemaCrimson,
+                                    trackColor = Color.White.copy(alpha = 0.25f),
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            } else {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = CinemaCrimson,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Filled.Pause,
+                                contentDescription = "Pause download",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                    DownloadStatus.PAUSED -> {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Resume download",
+                            tint = CinemaGold
+                        )
+                    }
+                    DownloadStatus.FAILED -> {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Retry download",
+                            tint = CinemaCrimson
+                        )
+                    }
+                    null -> {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = "Download for offline viewing",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        if (onOpenSubtitlesClick != null) {
+            IconButton(
+                onClick = onOpenSubtitlesClick,
+                modifier = Modifier.testTag("player_topbar_cc_button")
+            ) {
+                Icon(
+                    imageVector = if (ccActive) Icons.Filled.ClosedCaption else Icons.Outlined.ClosedCaptionOff,
+                    contentDescription = "Subtitles and sync",
+                    tint = when {
+                        ccActive -> CinemaEmerald
+                        hasSubtitles -> CinemaGold
+                        else -> Color.White.copy(alpha = 0.85f)
+                    }
+                )
+            }
+        }
+
+        if (onOpenVolumeBoostClick != null) {
+            val isBoosted = volumeBoostPercent > PlayerSettings.DEFAULT_VOLUME_BOOST
+            if (isBoosted) {
+                Surface(
+                    color = CinemaGold.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, CinemaGold.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onOpenVolumeBoostClick)
+                        .testTag("player_topbar_volume_boost_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Volume Boost $volumeBoostPercent%",
+                            tint = CinemaGold,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "$volumeBoostPercent%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = CinemaGold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            } else {
+                IconButton(
+                    onClick = onOpenVolumeBoostClick,
+                    modifier = Modifier.testTag("player_topbar_volume_boost_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = "Volume Boost",
+                        tint = Color.White.copy(alpha = 0.85f)
+                    )
+                }
             }
         }
 
@@ -615,6 +765,243 @@ fun QualitySelectorSheet(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun VolumeBoostSheet(
+    boostPercent: Int,
+    isNativePlayer: Boolean,
+    webBoostModeLabel: String? = null,
+    onSelectBoost: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val clamped = PlayerSettings.clampVolumeBoost(boostPercent)
+    val isBoosted = clamped > PlayerSettings.DEFAULT_VOLUME_BOOST
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CinemaSurface,
+        contentColor = MaterialTheme.colorScheme.onSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = null,
+                        tint = if (isBoosted) CinemaGold else CinemaCrimson
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Volume & Dialogue Boost",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    color = if (isBoosted) CinemaGold.copy(alpha = 0.16f) else CinemaEmerald.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isBoosted) CinemaGold.copy(alpha = 0.6f) else CinemaEmerald.copy(alpha = 0.5f)
+                    )
+                ) {
+                    Text(
+                        text = if (isBoosted) "$clamped% Boost" else "100% Normal",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isBoosted) CinemaGold else CinemaEmerald,
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .testTag("volume_boost_badge")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Surface(
+                color = CinemaCard,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Audio Gain Level",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White
+                        )
+                        Text(
+                            text = if (isNativePlayer) {
+                                "${AudioBoostMath.shortBadgeText(clamped)} (${AudioBoostMath.gainDbLabel(clamped)})"
+                            } else {
+                                AudioBoostMath.shortBadgeText(clamped)
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isBoosted) CinemaGold else CinemaEmerald
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Slider(
+                        value = clamped.toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = ((raw / 5f).let { kotlin.math.round(it) } * 5f).toInt()
+                            onSelectBoost(PlayerSettings.clampVolumeBoost(snapped))
+                        },
+                        valueRange = PlayerSettings.DEFAULT_VOLUME_BOOST.toFloat()..PlayerSettings.MAX_VOLUME_BOOST.toFloat(),
+                        steps = 19,
+                        colors = SliderDefaults.colors(
+                            thumbColor = if (isBoosted) CinemaGold else CinemaCrimson,
+                            activeTrackColor = if (isBoosted) CinemaGold else CinemaCrimson,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+                        ),
+                        modifier = Modifier.testTag("volume_boost_slider")
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("100% Normal", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("150%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("200% Max", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val presets = listOf(
+                    100 to "100% Normal",
+                    150 to "150% Boost",
+                    200 to "200% Max"
+                )
+                presets.forEach { (pct, label) ->
+                    val selected = clamped == pct
+                    OutlinedButton(
+                        onClick = { onSelectBoost(pct) },
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                selected && pct > 100 -> CinemaGold
+                                selected -> CinemaCrimson
+                                else -> Color.White.copy(alpha = 0.25f)
+                            }
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = when {
+                                selected && pct > 100 -> CinemaGold.copy(alpha = 0.16f)
+                                selected -> CinemaCrimson.copy(alpha = 0.18f)
+                                else -> CinemaCard
+                            },
+                            contentColor = when {
+                                selected && pct > 100 -> CinemaGold
+                                else -> Color.White
+                            }
+                        ),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("volume_boost_preset_$pct")
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Surface(
+                color = CinemaCard,
+                shape = MaterialTheme.shapes.medium,
+                border = BorderStroke(
+                    1.dp,
+                    if (isBoosted) CinemaGold.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.08f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.GraphicEq,
+                        contentDescription = null,
+                        tint = if (isBoosted) CinemaGold else CinemaEmerald,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isNativePlayer) {
+                                if (isBoosted) {
+                                    "Native Dialogue Gain Active (${AudioBoostMath.gainDbLabel(clamped)})"
+                                } else {
+                                    "Standard Native Audio (0.0 dB)"
+                                }
+                            } else {
+                                webBoostModeLabel ?: if (isBoosted) {
+                                    "Stream Unmuted & Volume Maxed (100%)"
+                                } else {
+                                    "Standard Embedded Stream Audio"
+                                }
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (isNativePlayer) {
+                                "Applies smooth hardware loudness gain to offline ExoPlayer audio without external apps."
+                            } else {
+                                "Ensures embedded video is unmuted and set to full player volume, with Web Audio gain applied when permitted by the host."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

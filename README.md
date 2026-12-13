@@ -8,7 +8,7 @@ Instead, you can build the `.apk` directly with **Gradle**, **Android Studio**, 
 
 ## Included Features
 - **TMDb Catalog & Metadata**: Trending, Popular, Top-Rated, Genre discovery, Multi/Movie/TV Series search, Cast, Trailers, Seasons, and Episode lists.
-- **8 Configurable Streaming Providers**: `VidLink`, `VidFast`, `VidCore`, `Embed.su`, `AutoEmbed`, `2Embed`, `MoviesAPI`, and `SmashyStream` (defined in `app/src/main/java/com/example/config/StreamProviders.kt`) with fast Server Switcher and automatic failover on errors or slow responses.
+- **4 Configurable Streaming Providers**: `VidLink`, `VidFast`, `VidCore`, and `CineSrc` (defined in `app/src/main/java/com/example/config/StreamProviders.kt`) with fast Server Switcher and automatic failover on errors or slow responses.
 - **AdShield & Redirect Guard**: Blocks ad domains, popups, and off-site redirects while preserving active provider playback (`AdBlockerEngine.kt`).
 - **Cinema Player Controls**:
   - Portrait 16:9 video frame with controls safely positioned above the Android navigation bar (`WindowInsets` + SafeArea spacing).
@@ -17,25 +17,29 @@ Instead, you can build the `.apk` directly with **Gradle**, **Android Studio**, 
   - Quick Seek (`-10s`, `+10s`, customizable Skip Intro `+85s`) and Next Episode button.
   - **Continue Watching / Resume** persisted locally (`WatchProgressStore`) and synced to Cloud Firestore with Google Sign-In.
   - **Streaming Quality Selector** (`Auto`, `480p`, `720p`, `1080p`) with live network speed & latency adaptation (`NetworkQualityMonitor.kt`).
+- **Offline Download Manager & Media3 Player**:
+  - Download movies and TV episodes from `VidLink`, `VidFast`, `VidCore`, or `CineSrc` in `Auto`, `1080p`, `720p`, or `480p`.
+  - Foreground notification support (`DownloadForegroundService`), live progress (`0%–100%`, `MB / MB`), Pause/Resume (with HTTP `Range` & HLS segment tracking), Cancel, Retry, and Delete confirmation.
+  - Dedicated **Downloads** tab organizing completed movies and TV episodes by Show -> Season for zero-internet offline playback via Media3 ExoPlayer.
 
 ---
 
-## Option 1: Build & Download APK via GitHub Actions (Recommended)
+## Option 1: Build & Download Release APK via GitHub Actions (Recommended)
 1. Push this repository to GitHub (`.github/workflows/build-apk.yml` is already included).
 2. In your GitHub repo, go to **Settings → Secrets and variables → Actions → New repository secret**:
    - Name: `TMDB_API_KEY`
    - Value: your TMDb API key
-   - *(Optional for signed release APKs)*: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`
-3. Open the **Actions** tab, select **Build Android APK** (triggers automatically on push to `main`/`master` or manually via **Run workflow**).
-4. Download **`cinevault-debug-apk`** from the workflow run's **Artifacts** section and install `app-debug.apk` on your Android device.
+   - *(Optional, to sign every release with your own persistent key instead of a CI upload key)*: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`
+3. Every push to `main`/`master`, version tag push (`v1.0.0`), or manual **Actions → Build & Release Android APK → Run workflow** automatically builds both `CineVault-release.apk` and `CineVault-debug.apk`.
+4. Download **`CineVault-release.apk`** directly from your repo's **Releases** page (or from the workflow run's **Artifacts** tab) and install it on your Android device.
 
 ---
 
 ## Option 2: Build APK Locally (CLI or Android Studio)
 
 ### Prerequisites
-- JDK 17+
-- Android SDK (API 36) / Android Studio
+- JDK 21+
+- Android SDK (API 36 / `platforms;android-36.1`, `build-tools;36.0.0`) / Android Studio
 
 ### Steps
 1. **Restore the debug signing keystore** (required once after cloning from GitHub):
@@ -73,9 +77,11 @@ Instead, you can build the `.apk` directly with **Gradle**, **Android Studio**, 
 ## Key Project Paths
 - `app/build.gradle.kts` & `gradle/libs.versions.toml` — Android Gradle & dependency configuration
 - `app/src/main/AndroidManifest.xml` — App permissions (`INTERNET`, `ACCESS_NETWORK_STATE`) and activity config
-- `app/src/main/java/com/example/config/StreamProviders.kt` — Central multi-provider streaming endpoints (`VidLink`, `VidFast`, `VidCore`, `Embed.su`, `AutoEmbed`, `2Embed`, `MoviesAPI`, `SmashyStream`)
+- `app/src/main/java/com/example/config/StreamProviders.kt` — Central multi-provider streaming endpoints (`VidLink`, `VidFast`, `VidCore`, `CineSrc`)
 - `app/src/main/java/com/example/config/TmdbConfig.kt` — TMDb endpoints & `BuildConfig.TMDB_API_KEY` binding
-- `app/src/main/java/com/example/screens/PlayerScreen.kt` — WebView cinema player, fullscreen/orientation, wakelock, resume, and controls
+- `app/src/main/java/com/example/screens/PlayerScreen.kt` — WebView cinema player, stream capture, fullscreen/orientation, wakelock, resume, and controls
+- `app/src/main/java/com/example/screens/DownloadsScreen.kt` & `OfflinePlayerScreen.kt` — Offline Download Manager & Media3 ExoPlayer
+- `app/src/main/java/com/example/services/DownloadEngine.kt` & `StreamSniffer.kt` — MP4/HLS download engine, pause/resume, and stream URL sniffer
 - `app/src/main/java/com/example/services/AdBlockerEngine.kt` — Ad & redirect guard + JS seek/quality hooks
 - `app/src/main/java/com/example/services/NetworkQualityMonitor.kt` — Connectivity & bandwidth/latency quality advisor
 - `.github/workflows/build-apk.yml` — Automated GitHub Actions APK build workflow

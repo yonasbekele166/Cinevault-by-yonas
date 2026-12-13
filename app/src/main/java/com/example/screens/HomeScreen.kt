@@ -38,12 +38,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,10 +76,15 @@ fun HomeScreen(
     onPlayNow: (mediaType: MediaType, mediaId: Int, title: String, season: Int, episode: Int, serverId: String?, progressSeconds: Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
     val continueState by viewModel.continueWatchingState.collectAsStateWithLifecycle()
     val watchlistState by viewModel.watchlistState.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        viewModel.checkForAppUpdate(context, manual = false)
+    }
 
     val watchlistIds = when (val ws = watchlistState) {
         is UiState.Success -> ws.data.map { "${it.mediaType}_${it.tmdbId}" }.toSet()

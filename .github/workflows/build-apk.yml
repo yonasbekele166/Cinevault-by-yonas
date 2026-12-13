@@ -1,34 +1,58 @@
-name: Build Android APK
+name: Build & Release Android APK
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version tag for GitHub Release (e.g. v1.0.0). Leave blank to update 'latest'."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
-    name: Assemble CineVault APK
+    name: Assemble & Release CineVault APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses and install SDK 36.1
+        shell: bash
+        run: |
+          set +o pipefail
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          mkdir -p "$SDK_DIR/licenses"
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' >> "$SDK_DIR/licenses/android-sdk-license"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Restore debug keystore
         run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+          if [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
       - name: Prepare .env for Secrets Gradle Plugin
@@ -36,7 +60,7 @@ jobs:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           if [ -n "$TMDB_API_KEY" ]; then
-            echo "TMDB_API_KEY=$TMDB_API_KEY" > .env
+            printf 'TMDB_API_KEY=%s\n' "$TMDB_API_KEY" > .env
           else
             cp .env.example .env
           fi
@@ -45,28 +69,84 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Using repository release signing keystore."
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > /tmp/release-keystore.jks
+            KEYSTORE_PATH=/tmp/release-keystore.jks ./gradlew assembleRelease --no-daemon --stacktrace
+            rm -f /tmp/release-keystore.jks
+          else
+            echo "KEYSTORE secrets not set; generating temporary CI upload keystore for signed release APK."
+            CI_PASS="cinevault_$(date +%s)"
+            keytool -genkeypair -v \
+              -keystore /tmp/ci-upload-key.jks \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$CI_PASS" \
+              -keypass "$CI_PASS" \
+              -dname "CN=CineVault, OU=Mobile, O=CineVault, L=City, S=State, C=US"
+            KEYSTORE_PATH=/tmp/ci-upload-key.jks STORE_PASSWORD="$CI_PASS" KEY_PASSWORD="$CI_PASS" ./gradlew assembleRelease --no-daemon --stacktrace
+            rm -f /tmp/ci-upload-key.jks
+          fi
+
+      - name: Stage APK outputs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/CineVault-release.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/CineVault-debug.apk
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinevault-release-apk
+          path: dist/CineVault-release.apk
+          if-no-files-found: error
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: cinevault-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: dist/CineVault-debug.apk
           if-no-files-found: error
 
-      - name: Build Release APK (when release keystore secrets are set)
-        if: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
-        env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Determine GitHub Release metadata
+        id: release_meta
+        if: github.event_name != 'pull_request'
+        shell: bash
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release-keystore.jks
-          KEYSTORE_PATH="$PWD/release-keystore.jks" ./gradlew assembleRelease --no-daemon
+          INPUT_TAG="${{ inputs.release_tag }}"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+            echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+            echo "release_name=CineVault $TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$INPUT_TAG" ]; then
+            echo "tag_name=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "release_name=CineVault $INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_name=latest" >> "$GITHUB_OUTPUT"
+            echo "release_name=CineVault Latest Build" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Upload Release APK artifact
-        if: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release with APK files
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
         with:
-          name: cinevault-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: ignore
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: ${{ steps.release_meta.outputs.release_name }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            dist/CineVault-release.apk
+            dist/CineVault-debug.apk

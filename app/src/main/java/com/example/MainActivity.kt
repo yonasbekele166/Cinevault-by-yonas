@@ -14,15 +14,19 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -44,7 +48,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -58,10 +64,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.models.DownloadStatus
 import com.example.models.MediaType
 import com.example.screens.AuthScreen
 import com.example.screens.DetailScreen
+import com.example.screens.DownloadsScreen
 import com.example.screens.HomeScreen
+import com.example.screens.OfflinePlayerScreen
 import com.example.screens.PlayerScreen
 import com.example.screens.SearchScreen
 import com.example.screens.SeriesScreen
@@ -69,6 +78,7 @@ import com.example.screens.SettingsScreen
 import com.example.screens.WatchlistScreen
 import com.example.services.AuthService
 import com.example.services.CinemaViewModel
+import com.example.services.DownloadEngine
 import com.example.services.LibraryRepository
 import com.example.services.NetworkQualityMonitor
 import com.example.services.SettingsRepository
@@ -78,6 +88,7 @@ import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.CinemaObsidian
 import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.CineVaultTheme
+import com.example.widgets.VersionUpgradeDialog
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -104,6 +115,7 @@ private sealed class TopLevelTab(
     data object Home : TopLevelTab("home", "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_home")
     data object Series : TopLevelTab("series", "Series", Icons.Filled.Tv, Icons.Outlined.Tv, "nav_series")
     data object Search : TopLevelTab("search", "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_search")
+    data object Downloads : TopLevelTab("downloads", "Downloads", Icons.Filled.DownloadForOffline, Icons.Outlined.DownloadForOffline, "nav_downloads")
     data object Watchlist : TopLevelTab("watchlist", "Watchlist", Icons.Filled.Bookmark, Icons.Outlined.BookmarkBorder, "nav_watchlist")
     data object Settings : TopLevelTab("settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
 }
@@ -112,6 +124,7 @@ private val topLevelTabs = listOf(
     TopLevelTab.Home,
     TopLevelTab.Series,
     TopLevelTab.Search,
+    TopLevelTab.Downloads,
     TopLevelTab.Watchlist,
     TopLevelTab.Settings
 )
@@ -146,6 +159,7 @@ fun CineVaultMainShell(currentUserId: String) {
                     settingsRepository = SettingsRepository(app),
                     watchProgressStore = WatchProgressStore(app, currentUserId),
                     networkQualityMonitor = NetworkQualityMonitor(app),
+                    downloadEngine = DownloadEngine.getInstance(app),
                     tmdbApi = TmdbApiClient.service,
                     currentUserId = currentUserId
                 )
@@ -162,6 +176,15 @@ fun CineVaultMainShell(currentUserId: String) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val downloads by viewModel.downloadsState.collectAsStateWithLifecycle()
+    val appUpdateInfo by viewModel.appUpdateInfo.collectAsStateWithLifecycle()
+    val activeDownloadCount = remember(downloads) {
+        downloads.count {
+            it.status == DownloadStatus.RESOLVING ||
+                it.status == DownloadStatus.QUEUED ||
+                it.status == DownloadStatus.DOWNLOADING
+        }
+    }
 
     LaunchedEffect(statusBanner) {
         statusBanner?.let { msg ->
@@ -233,12 +256,35 @@ fun CineVaultMainShell(currentUserId: String) {
                                     }
                                 },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
+                                    if (tab == TopLevelTab.Downloads && activeDownloadCount > 0) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = CinemaCrimson, contentColor = Color.White) {
+                                                    Text("$activeDownloadCount")
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = tab.label
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 },
-                                label = { Text(tab.label) },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = CinemaCrimson,
                                     selectedTextColor = Color.White,
@@ -274,10 +320,25 @@ fun CineVaultMainShell(currentUserId: String) {
                                     }
                                 },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
-                                    )
+                                    if (tab == TopLevelTab.Downloads && activeDownloadCount > 0) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = CinemaCrimson, contentColor = Color.White) {
+                                                    Text("$activeDownloadCount")
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = tab.label
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    }
                                 },
                                 label = { Text(tab.label) },
                                 colors = NavigationRailItemDefaults.colors(
@@ -338,6 +399,14 @@ fun CineVaultMainShell(currentUserId: String) {
                             onOpenDetail = ::navigateToDetail
                         )
                     }
+                    composable(TopLevelTab.Downloads.route) {
+                        DownloadsScreen(
+                            viewModel = viewModel,
+                            onPlayOffline = { downloadId ->
+                                navController.navigate("offline_player/${Uri.encode(downloadId)}")
+                            }
+                        )
+                    }
                     composable(TopLevelTab.Watchlist.route) {
                         WatchlistScreen(
                             viewModel = viewModel,
@@ -375,7 +444,23 @@ fun CineVaultMainShell(currentUserId: String) {
                                     serverId = serverId,
                                     progressSeconds = progressSec
                                 )
+                            },
+                            onPlayOffline = { downloadId ->
+                                navController.navigate("offline_player/${Uri.encode(downloadId)}")
                             }
+                        )
+                    }
+                    composable(
+                        route = "offline_player/{downloadId}",
+                        arguments = listOf(
+                            navArgument("downloadId") { type = NavType.StringType }
+                        )
+                    ) { entry ->
+                        val downloadId = entry.arguments?.getString("downloadId").orEmpty()
+                        OfflinePlayerScreen(
+                            viewModel = viewModel,
+                            initialDownloadId = downloadId,
+                            onBack = { navController.popBackStack() }
                         )
                     }
                     composable(
@@ -425,6 +510,13 @@ fun CineVaultMainShell(currentUserId: String) {
                     }
                 }
             }
+        }
+
+        appUpdateInfo?.let { info ->
+            VersionUpgradeDialog(
+                updateInfo = info,
+                onDismiss = { viewModel.dismissAppUpdateDialog() }
+            )
         }
     }
 }

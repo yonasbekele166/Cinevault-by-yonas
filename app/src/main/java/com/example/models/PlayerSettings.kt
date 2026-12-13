@@ -29,12 +29,22 @@ data class PlayerSettings(
     val defaultServerId: String = "vidlink",
     val autoFallbackServer: Boolean = true,
     val totalAdsBlocked: Int = 0,
-    val preferredQualityId: String = StreamQuality.AUTO.id
+    val preferredQualityId: String = StreamQuality.AUTO.id,
+    val volumeBoostPercent: Int = DEFAULT_VOLUME_BOOST
 ) {
     val preferredQuality: StreamQuality
         get() = StreamQuality.fromId(preferredQualityId)
 
+    val isVolumeBoosted: Boolean
+        get() = volumeBoostPercent > DEFAULT_VOLUME_BOOST
+
     companion object {
+        const val DEFAULT_VOLUME_BOOST = 100
+        const val MAX_VOLUME_BOOST = 200
         val SKIP_DURATION_OPTIONS = listOf(60, 75, 85, 90)
+        val VOLUME_BOOST_PRESETS = listOf(100, 150, 200)
+
+        fun clampVolumeBoost(percent: Int): Int =
+            percent.coerceIn(DEFAULT_VOLUME_BOOST, MAX_VOLUME_BOOST)
     }
 }

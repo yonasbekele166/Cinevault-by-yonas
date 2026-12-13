@@ -1,19 +1,28 @@
 package com.example.services
 
+import android.content.Context
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.config.StreamProviders
 import com.example.config.TmdbConfig
+import com.example.models.CapturedStreamInfo
+import com.example.models.CapturedSubtitleTrack
 import com.example.models.ContinueWatchingItem
+import com.example.models.DownloadItem
 import com.example.models.Genre
+import com.example.models.MediaSubtitleConfig
 import com.example.models.MediaType
 import com.example.models.MovieDetail
 import com.example.models.PlayerSettings
 import com.example.models.SeasonDetail
+import com.example.models.StreamQuality
 import com.example.models.TmdbMediaItem
 import com.example.models.TvDetail
 import com.example.models.UiState
 import com.example.models.WatchlistItem
+import java.util.concurrent.ConcurrentHashMap
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -68,6 +77,7 @@ class CinemaViewModel(
     private val settingsRepository: SettingsRepository,
     private val watchProgressStore: WatchProgressStore,
     private val networkQualityMonitor: NetworkQualityMonitor,
+    private val downloadEngine: DownloadEngine,
     private val tmdbApi: TmdbApiService,
     private val currentUserId: String
 ) : ViewModel() {
@@ -93,7 +103,21 @@ class CinemaViewModel(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    private val _appUpdateInfo = MutableStateFlow<AppUpdateInfo?>(null)
+    val appUpdateInfo: StateFlow<AppUpdateInfo?> = _appUpdateInfo.asStateFlow()
+
+    private var hasRunStartupUpdateCheck = false
+    private var dismissedUpdateVersion: String? = null
+
     val localProgressMap: StateFlow<Map<String, LocalWatchProgress>> = watchProgressStore.progressMapFlow
+
+    val downloadsState: StateFlow<List<DownloadItem>> = downloadEngine.downloads
+    val mediaSubtitlesState: StateFlow<Map<String, MediaSubtitleConfig>> = downloadEngine.mediaSubtitles
+    val offlineCcEnabled: StateFlow<Boolean> = downloadEngine.offlineCcEnabled
+    val offlineCcFontSizeSp: StateFlow<Float> = downloadEngine.offlineCcFontSizeSp
+
+    private val capturedStreams = ConcurrentHashMap<String, CapturedStreamInfo>()
+    private val capturedSubtitles = ConcurrentHashMap<String, MutableList<CapturedSubtitleTrack>>()
 
     val watchlistState: StateFlow<UiState<List<WatchlistItem>>> =
         libraryRepository.observeWatchlist(currentUserId)
@@ -162,6 +186,33 @@ class CinemaViewModel(
 
     fun clearStatusBanner() {
         _statusBanner.value = null
+    }
+
+    fun checkForAppUpdate(context: Context, manual: Boolean = false) {
+        if (!manual && hasRunStartupUpdateCheck) return
+        hasRunStartupUpdateCheck = true
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            val info = AppUpdateService.checkForUpdate(appContext)
+            if (info != null) {
+                if (manual || info.forceUpdate || dismissedUpdateVersion != info.latestVersion) {
+                    _appUpdateInfo.value = info
+                }
+            } else if (manual) {
+                val installed = AppUpdateService.formatDisplayVersion(
+                    AppUpdateService.getInstalledVersion(appContext)
+                )
+                _statusBanner.value = "CineVault $installed is up to date"
+            }
+        }
+    }
+
+    fun dismissAppUpdateDialog() {
+        val current = _appUpdateInfo.value ?: return
+        if (!current.forceUpdate) {
+            dismissedUpdateVersion = current.latestVersion
+            _appUpdateInfo.value = null
+        }
     }
 
     fun getSavedProgress(
@@ -471,6 +522,7 @@ class CinemaViewModel(
         syncToCloud: Boolean = true
     ) {
         // Persist synchronously to local SharedPreferences so immediate exit/pause never loses timestamp
+        val safeServerId = StreamProviders.normalizeId(preferredServerId)
         watchProgressStore.saveProgress(
             tmdbId = tmdbId,
             imdbId = imdbId,
@@ -481,7 +533,7 @@ class CinemaViewModel(
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
             episodeTitle = episodeTitle,
-            preferredServerId = preferredServerId,
+            preferredServerId = safeServerId,
             progressSeconds = progressSeconds,
             durationSeconds = durationSeconds
         )
@@ -499,7 +551,7 @@ class CinemaViewModel(
                     seasonNumber = seasonNumber,
                     episodeNumber = episodeNumber,
                     episodeTitle = episodeTitle,
-                    preferredServerId = preferredServerId,
+                    preferredServerId = safeServerId,
                     progressSeconds = progressSeconds,
                     durationSeconds = durationSeconds
                 )
@@ -534,6 +586,10 @@ class CinemaViewModel(
         viewModelScope.launch { settingsRepository.setPreferredQualityId(qualityId) }
     }
 
+    fun setVolumeBoostPercent(percent: Int) {
+        viewModelScope.launch { settingsRepository.setVolumeBoostPercent(percent) }
+    }
+
     fun refreshNetworkSpeed() {
         networkQualityMonitor.refreshAll()
     }
@@ -542,13 +598,183 @@ class CinemaViewModel(
         viewModelScope.launch { settingsRepository.addBlockedAdsCount(delta) }
     }
 
+    fun recordCapturedStream(info: CapturedStreamInfo) {
+        if (!StreamSniffer.isPlayableStreamUrl(info.url)) return
+        val existing = capturedStreams[info.mediaKey]
+        if (existing == null ||
+            existing.providerId != info.providerId ||
+            StreamSniffer.scoreStreamCandidate(info.url) >= StreamSniffer.scoreStreamCandidate(existing.url)
+        ) {
+            capturedStreams[info.mediaKey] = info
+        }
+    }
+
+    fun recordCapturedSubtitle(track: CapturedSubtitleTrack) {
+        if (!StreamSniffer.isSubtitleUrl(track.url)) return
+        val list = capturedSubtitles.getOrPut(track.mediaKey) { java.util.Collections.synchronizedList(mutableListOf()) }
+        synchronized(list) {
+            if (list.none { it.url == track.url }) {
+                list.add(track)
+            }
+        }
+    }
+
+    fun getCapturedStream(mediaKey: String, providerId: String? = null): CapturedStreamInfo? {
+        val cached = capturedStreams[mediaKey] ?: return null
+        if (providerId != null && cached.providerId != providerId) {
+            // Still return cached stream if none captured for another provider
+            return cached
+        }
+        return cached
+    }
+
+    fun startDownload(
+        mediaType: MediaType,
+        tmdbId: Int,
+        imdbId: String?,
+        title: String,
+        posterPath: String?,
+        backdropPath: String?,
+        seasonNumber: Int = 0,
+        episodeNumber: Int = 0,
+        episodeTitle: String? = null,
+        quality: StreamQuality,
+        preferredProviderId: String
+    ) {
+        val mediaKey = DownloadItem.idFor(mediaType, tmdbId, seasonNumber, episodeNumber)
+        val cached = getCapturedStream(mediaKey, preferredProviderId)
+        val cachedSubs = capturedSubtitles[mediaKey]?.let { synchronized(it) { it.toList() } }.orEmpty()
+        downloadEngine.enqueueDownload(
+            mediaType = mediaType,
+            tmdbId = tmdbId,
+            imdbId = imdbId,
+            title = title,
+            posterPath = posterPath,
+            backdropPath = backdropPath,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            episodeTitle = episodeTitle,
+            quality = quality,
+            preferredProviderId = preferredProviderId,
+            cachedStream = cached,
+            capturedSubtitles = cachedSubs
+        )
+        val epLabel = if (mediaType == MediaType.TV) {
+            " S${seasonNumber}E${episodeNumber}"
+        } else ""
+        val qLabel = if (quality == StreamQuality.AUTO) "Auto" else quality.label
+        _statusBanner.value = "Downloading $title$epLabel ($qLabel)"
+    }
+
+    fun pauseDownload(downloadId: String) {
+        downloadEngine.pauseDownload(downloadId)
+    }
+
+    fun resumeDownload(downloadId: String) {
+        downloadEngine.resumeDownload(downloadId)
+    }
+
+    fun retryDownload(downloadId: String) {
+        downloadEngine.retryDownload(downloadId)
+    }
+
+    fun cancelOrDeleteDownload(downloadId: String) {
+        downloadEngine.cancelOrDeleteDownload(downloadId)
+        _statusBanner.value = "Removed download"
+    }
+
+    fun setOfflineCcEnabled(enabled: Boolean) {
+        downloadEngine.setOfflineCcEnabled(enabled)
+    }
+
+    fun setOfflineCcFontSizeSp(sizeSp: Float) {
+        downloadEngine.setOfflineCcFontSizeSp(sizeSp)
+    }
+
+    fun selectOfflineSubtitleTrack(mediaKey: String, trackId: String?) {
+        downloadEngine.selectSubtitleTrack(mediaKey, trackId)
+        if (trackId == DownloadItem.SUBTITLE_OFF_ID) {
+            downloadEngine.setOfflineCcEnabled(false)
+        } else if (!trackId.isNullOrBlank()) {
+            downloadEngine.setOfflineCcEnabled(true)
+        }
+    }
+
+    fun adjustSubtitleOffset(mediaKey: String, deltaMs: Long): Long {
+        return downloadEngine.adjustSubtitleOffsetMs(mediaKey, deltaMs)
+    }
+
+    fun resetSubtitleOffset(mediaKey: String) {
+        downloadEngine.setSubtitleOffsetMs(mediaKey, 0L)
+    }
+
+    fun importOfflineSubtitle(
+        mediaKey: String,
+        uri: Uri,
+        displayName: String?,
+        onComplete: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = downloadEngine.importLocalSubtitle(mediaKey, uri, displayName)
+            res.onSuccess { track ->
+                onComplete(Result.success("Imported \"${track.label}\""))
+            }.onFailure { err ->
+                onComplete(Result.failure(err))
+            }
+        }
+    }
+
+    fun fetchSubtitlesForMedia(
+        mediaKey: String,
+        mediaType: MediaType,
+        tmdbId: Int,
+        imdbId: String?,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        onComplete: (Result<Int>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val cachedSubs = capturedSubtitles[mediaKey]?.let { synchronized(it) { it.toList() } }.orEmpty()
+            val res = downloadEngine.fetchSubtitlesForMedia(
+                mediaKey = mediaKey,
+                mediaType = mediaType,
+                tmdbId = tmdbId,
+                imdbId = imdbId,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                capturedTracks = cachedSubs
+            )
+            res.onSuccess { tracks ->
+                onComplete(Result.success(tracks.size))
+            }.onFailure { err ->
+                onComplete(Result.failure(err))
+            }
+        }
+    }
+
+    fun fetchSubtitlesForDownload(
+        downloadId: String,
+        onComplete: (Result<Int>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = downloadEngine.fetchSubtitlesForExistingDownload(downloadId)
+            res.onSuccess { tracks ->
+                onComplete(Result.success(tracks.size))
+            }.onFailure { err ->
+                onComplete(Result.failure(err))
+            }
+        }
+    }
+
     private fun mergeContinueWatching(
         cloudItems: List<ContinueWatchingItem>,
         localMap: Map<String, LocalWatchProgress>
     ): List<ContinueWatchingItem> {
         val byDocId = linkedMapOf<String, ContinueWatchingItem>()
         cloudItems.forEach { item ->
-            byDocId[item.id] = item
+            byDocId[item.id] = item.copy(
+                preferredServerId = StreamProviders.normalizeId(item.preferredServerId)
+            )
         }
 
         val latestLocalEntries = localMap.values.filter { entry ->
@@ -573,7 +799,7 @@ class CinemaViewModel(
                     seasonNumber = local.seasonNumber.toLong(),
                     episodeNumber = local.episodeNumber.toLong(),
                     episodeTitle = local.episodeTitle ?: cloud?.episodeTitle.orEmpty(),
-                    preferredServerId = local.preferredServerId,
+                    preferredServerId = StreamProviders.normalizeId(local.preferredServerId),
                     progressSeconds = local.progressSeconds,
                     durationSeconds = local.durationSeconds,
                     updatedAt = Timestamp(local.lastWatchedAtMs / 1000L, 0)

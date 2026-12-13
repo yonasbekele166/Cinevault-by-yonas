@@ -33,7 +33,7 @@ data class StreamProvider(
     ): String = appendQualityIfSupported(tvUrlBuilder(tmdbId, imdbId, season, episode), quality)
 
     private fun appendQualityIfSupported(baseUrl: String, quality: StreamQuality): String {
-        if (!supportsQualityQuery || quality == StreamQuality.AUTO || quality.heightPx <= 0) {
+        if (!supportsQualityQuery || baseUrl.isBlank() || quality == StreamQuality.AUTO || quality.heightPx <= 0) {
             return baseUrl
         }
         val sep = if (baseUrl.contains("?")) "&" else "?"
@@ -93,92 +93,40 @@ object StreamProviders {
             }
         ),
         StreamProvider(
-            id = "embedsu",
-            name = "Embed.su",
-            primaryDomain = "embed.su",
-            allowedMediaHosts = setOf("embed.su", "www.embed.su"),
-            supportsImdb = true,
-            qualityLabel = "HD • Multi",
-            priority = 4,
-            movieUrlBuilder = { tmdbId, imdbId ->
-                val id = imdbId?.takeIf { it.isNotBlank() } ?: tmdbId.toString()
-                "https://embed.su/embed/movie/$id"
-            },
-            tvUrlBuilder = { tmdbId, _, season, episode ->
-                "https://embed.su/embed/tv/$tmdbId/$season/$episode"
-            }
-        ),
-        StreamProvider(
-            id = "autoembed",
-            name = "AutoEmbed",
-            primaryDomain = "player.autoembed.cc",
-            allowedMediaHosts = setOf("player.autoembed.cc", "autoembed.co", "www.autoembed.co"),
-            supportsImdb = true,
-            qualityLabel = "HD • Backup",
-            priority = 5,
-            movieUrlBuilder = { tmdbId, imdbId ->
-                val id = imdbId?.takeIf { it.isNotBlank() } ?: tmdbId.toString()
-                "https://player.autoembed.cc/embed/movie/$id"
-            },
-            tvUrlBuilder = { tmdbId, _, season, episode ->
-                "https://player.autoembed.cc/embed/tv/$tmdbId/$season/$episode"
-            }
-        ),
-        StreamProvider(
-            id = "twoembed",
-            name = "2Embed",
-            primaryDomain = "www.2embed.cc",
-            allowedMediaHosts = setOf("2embed.cc", "www.2embed.cc", "2embed.skin", "www.2embed.skin"),
-            supportsImdb = true,
-            qualityLabel = "HD • Classic",
-            priority = 6,
-            movieUrlBuilder = { tmdbId, imdbId ->
-                val id = imdbId?.takeIf { it.isNotBlank() } ?: tmdbId.toString()
-                "https://www.2embed.cc/embed/$id"
-            },
-            tvUrlBuilder = { tmdbId, imdbId, season, episode ->
-                val id = imdbId?.takeIf { it.isNotBlank() } ?: tmdbId.toString()
-                "https://www.2embed.cc/embedtv/$id&s=$season&e=$episode"
-            }
-        ),
-        StreamProvider(
-            id = "moviesapi",
-            name = "MoviesAPI",
-            primaryDomain = "moviesapi.club",
-            allowedMediaHosts = setOf("moviesapi.club", "moviesapi.to", "www.moviesapi.to"),
+            id = "cinesrc",
+            name = "CineSrc",
+            primaryDomain = "cinesrc.st",
+            allowedMediaHosts = setOf("cinesrc.st", "www.cinesrc.st", "cinesrc.pro", "www.cinesrc.pro"),
             supportsImdb = false,
-            qualityLabel = "HD • Mirror",
-            priority = 7,
+            supportsQualityQuery = false,
+            qualityLabel = "HD • Clean",
+            priority = 4,
             movieUrlBuilder = { tmdbId, _ ->
-                "https://moviesapi.club/movie/$tmdbId"
+                "https://cinesrc.st/embed/movie/$tmdbId"
             },
             tvUrlBuilder = { tmdbId, _, season, episode ->
-                "https://moviesapi.club/tv/$tmdbId-$season-$episode"
-            }
-        ),
-        StreamProvider(
-            id = "smashystream",
-            name = "SmashyStream",
-            primaryDomain = "player.smashy.stream",
-            allowedMediaHosts = setOf("player.smashy.stream", "smashystream.com", "embed.smashystream.com"),
-            supportsImdb = true,
-            qualityLabel = "HD • Alt",
-            priority = 8,
-            movieUrlBuilder = { tmdbId, imdbId ->
-                val imdbParam = imdbId?.takeIf { it.isNotBlank() }?.let { "&imdb=$it" }.orEmpty()
-                "https://player.smashy.stream/movie/$tmdbId?tmdb=$tmdbId$imdbParam"
-            },
-            tvUrlBuilder = { tmdbId, imdbId, season, episode ->
-                val imdbParam = imdbId?.takeIf { it.isNotBlank() }?.let { "&imdb=$it" }.orEmpty()
-                "https://player.smashy.stream/tv/$tmdbId?s=$season&e=$episode$imdbParam"
+                "https://cinesrc.st/embed/tv/$tmdbId?s=$season&e=$episode"
             }
         )
     )
 
     val defaultProvider: StreamProvider = providers.first()
 
+    fun isSupported(id: String?): Boolean =
+        !id.isNullOrBlank() && providers.any { it.id == id }
+
     fun findById(id: String?): StreamProvider =
         providers.firstOrNull { it.id == id } ?: defaultProvider
+
+    fun normalizeId(id: String?): String = findById(id).id
+
+    fun resolvePreferred(vararg candidateIds: String?): StreamProvider {
+        for (candidate in candidateIds) {
+            val match = providers.firstOrNull { it.id == candidate }
+            if (match != null) return match
+        }
+        return defaultProvider
+    }
 
     fun nextFallback(currentId: String, triedIds: Set<String>): StreamProvider? {
         val currentIndex = providers.indexOfFirst { it.id == currentId }
