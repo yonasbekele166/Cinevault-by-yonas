@@ -1,0 +1,10 @@
+{
+  "latestVersion": "1.0.0",
+  "forceUpdate": false,
+  "downloadUrl": "https://github.com/yonasbekele166/Cinevault-by-yonas/releases/latest/download/app-release.apk",
+  "changelog": [
+    "Improved video streaming & offline subtitles",
+    "Bug fixes and performance improvements"
+  ],
+  "supportContact": "@your_telegram_or_email"
+}
