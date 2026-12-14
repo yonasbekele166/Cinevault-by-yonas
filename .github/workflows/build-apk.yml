@@ -36,26 +36,41 @@ jobs:
         run: |
           set +o pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          mkdir -p "$SDK_DIR/licenses"
-
-          SDKMANAGER="$(command -v sdkmanager 2>/dev/null || find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          SDKMANAGER="$(command -v sdkmanager 2>/dev/null || true)"
+          if [ -z "$SDKMANAGER" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -z "$SDKMANAGER" ] && [ -d "$SDK_DIR/cmdline-tools" ]; then
+            SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
           if [ -z "$SDKMANAGER" ]; then
-            echo "Downloading Android cmdline-tools..."
+            echo "Downloading Android cmdline-tools into writable temp SDK..."
+            SDK_DIR="${{ runner.temp }}/android-sdk"
             mkdir -p "$SDK_DIR/cmdline-tools"
             curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
-            rm -rf "$SDK_DIR/cmdline-tools/latest"
             mv /tmp/cmdline-extract/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
             rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
             SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDKMANAGER"
           fi
 
-          chmod +x "$SDKMANAGER"
-          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n84831b9409646a918e30573bab4c9c91346d8abd\n' >> "$SDK_DIR/licenses/android-sdk-license"
-          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+          RUN_AS=""
+          if [ ! -w "$SDK_DIR" ] && command -v sudo >/dev/null 2>&1; then
+            RUN_AS="sudo"
+          fi
 
-          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
-          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-36.1" || true
+          $RUN_AS mkdir -p "$SDK_DIR/licenses"
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n84831b9409646a918e30573bab4c9c91346d8abd\n' | $RUN_AS tee -a "$SDK_DIR/licenses/android-sdk-license" >/dev/null
+          yes | $RUN_AS "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+
+          $RUN_AS "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          $RUN_AS "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-36.1" || true
+
+          if [ -n "$RUN_AS" ]; then
+            $RUN_AS chmod a+rwx "$SDK_DIR" || true
+            $RUN_AS chown -R "$(id -u):$(id -g)" "$SDK_DIR/licenses" "$SDK_DIR/platforms" "$SDK_DIR/build-tools" 2>/dev/null || true
+          fi
 
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
