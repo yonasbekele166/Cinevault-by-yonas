@@ -30,8 +30,8 @@ Instead, you can build the `.apk` directly with **Gradle**, **Android Studio**, 
    - Name: `TMDB_API_KEY`
    - Value: your TMDb API key
    - *(Optional, to sign every release with your own persistent key instead of a CI upload key)*: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`
-3. Every push to `main`/`master`, version tag push (`v1.0.0`), or manual **Actions → Build & Release Android APK → Run workflow** automatically builds both `CineVault-release.apk` and `CineVault-debug.apk`.
-4. Download **`CineVault-release.apk`** directly from your repo's **Releases** page (or from the workflow run's **Artifacts** tab) and install it on your Android device.
+3. Every push to `main`/`master`, version tag push (`v1.0.2`), or manual **Actions → Build & Release Android APK → Run workflow** runs unit tests and automatically builds `CineVault.v<version>.apk`, `CineVault-release.apk`, and `CineVault-debug.apk`.
+4. Download **`CineVault.v1.0.2.apk`** or **`CineVault-release.apk`** directly from your repo's **Releases** page (or from the workflow run's **Artifacts** tab) and install it on your Android device. (Ensure **Settings → Actions → General → Workflow permissions** is set to **Read and write permissions** so the release step can publish APKs.)
 
 ---
 
