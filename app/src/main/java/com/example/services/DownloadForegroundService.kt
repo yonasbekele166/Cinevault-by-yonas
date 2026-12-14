@@ -76,16 +76,21 @@ class DownloadForegroundService : Service() {
                         } else {
                             "Downloading ${active.size} videos"
                         }
-                        val content = if (primary.status == DownloadStatus.RESOLVING) {
-                            "Resolving ${primary.resolvedQualityLabel} stream..."
-                        } else {
-                            "${primary.progressPercent}% • ${primary.formattedProgress}"
+                        val content = when {
+                            !primary.statusNote.isNullOrBlank() && primary.progressPercent > 0 ->
+                                "${primary.progressPercent}% • ${primary.statusNote}"
+                            !primary.statusNote.isNullOrBlank() ->
+                                primary.statusNote
+                            primary.status == DownloadStatus.RESOLVING ->
+                                "Resolving ${primary.resolvedQualityLabel} stream..."
+                            else ->
+                                "${primary.progressPercent}% • ${primary.formattedProgress}"
                         }
                         val notif = buildNotification(
                             title = title,
                             content = content,
                             progressPercent = primary.progressPercent,
-                            indeterminate = primary.status == DownloadStatus.RESOLVING || primary.progressPercent <= 0
+                            indeterminate = primary.progressPercent <= 0
                         )
                         runCatching { manager.notify(NOTIFICATION_ID, notif) }
                     }

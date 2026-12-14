@@ -74,6 +74,7 @@ data class DownloadItem(
     val completedSegments: Int = 0,
     val totalSegments: Int = 0,
     val errorMessage: String? = null,
+    val statusNote: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 ) {

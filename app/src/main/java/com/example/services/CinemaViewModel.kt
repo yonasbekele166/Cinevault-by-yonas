@@ -198,11 +198,14 @@ class CinemaViewModel(
                 if (manual || info.forceUpdate || dismissedUpdateVersion != info.latestVersion) {
                     _appUpdateInfo.value = info
                 }
-            } else if (manual) {
-                val installed = AppUpdateService.formatDisplayVersion(
-                    AppUpdateService.getInstalledVersion(appContext)
-                )
-                _statusBanner.value = "CineVault $installed is up to date"
+            } else {
+                _appUpdateInfo.value = null
+                if (manual) {
+                    val installed = AppUpdateService.formatDisplayVersion(
+                        AppUpdateService.getInstalledVersion(appContext)
+                    )
+                    _statusBanner.value = "CineVault $installed is up to date"
+                }
             }
         }
     }

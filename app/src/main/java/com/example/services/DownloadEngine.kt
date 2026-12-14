@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -36,7 +37,9 @@ import kotlin.math.abs
  * - Stream sniffing/capture from VidLink, VidFast, VidCore, and CineSrc
  * - Resumable MP4 / direct video downloads (HTTP Range)
  * - HLS (.m3u8) quality selection (480p / 720p / 1080p / Auto) & local offline segment assembly
- * - Pause, Resume, Cancel, Retry, and Delete
+ * - Per-segment exponential backoff retries (up to 5 attempts) with proper User-Agent / Referer headers
+ * - Automatic alternative quality & multi-server fallback when segments fail or expire
+ * - Pause, Resume, Cancel, Retry (preserving downloaded segments/bytes), and Delete
  */
 class DownloadEngine private constructor(context: Context) {
 
@@ -249,10 +252,11 @@ class DownloadEngine private constructor(context: Context) {
             streamUrl = validCached?.url.orEmpty(),
             headers = validCached?.headers.orEmpty(),
             isHls = validCached?.isHls == true,
-            status = if (validCached != null) DownloadStatus.DOWNLOADING else DownloadStatus.RESOLVING
+            status = if (validCached != null) DownloadStatus.DOWNLOADING else DownloadStatus.RESOLVING,
+            statusNote = if (validCached != null) "Starting download..." else "Finding stream..."
         )
         store.upsert(item)
-        launchDownloadJob(item, allowReSniffOn403 = true)
+        launchDownloadJob(item)
         return item
     }
 
@@ -264,7 +268,8 @@ class DownloadEngine private constructor(context: Context) {
         store.upsert(
             current.copy(
                 status = DownloadStatus.PAUSED,
-                errorMessage = null
+                errorMessage = null,
+                statusNote = null
             )
         )
     }
@@ -273,24 +278,40 @@ class DownloadEngine private constructor(context: Context) {
         val current = store.findById(downloadId) ?: return
         if (current.status == DownloadStatus.COMPLETED || current.status == DownloadStatus.DOWNLOADING) return
         pausedOrCanceledIds.remove(downloadId)
+        val resumeNote = if (current.completedSegments > 0 && current.totalSegments > 0) {
+            "Resuming from part ${current.completedSegments + 1}/${current.totalSegments}..."
+        } else if (current.downloadedBytes > 0L) {
+            "Resuming download..."
+        } else {
+            null
+        }
         val next = current.copy(
             status = if (current.streamUrl.isBlank()) DownloadStatus.RESOLVING else DownloadStatus.DOWNLOADING,
-            errorMessage = null
+            errorMessage = null,
+            statusNote = resumeNote
         )
         store.upsert(next)
-        launchDownloadJob(next, allowReSniffOn403 = true)
+        launchDownloadJob(next)
     }
 
     fun retryDownload(downloadId: String) {
         val current = store.findById(downloadId) ?: return
         pausedOrCanceledIds.remove(downloadId)
         activeJobs[downloadId]?.cancel()
+        val resumeNote = if (current.completedSegments > 0 && current.totalSegments > 0) {
+            "Resuming from part ${current.completedSegments + 1}/${current.totalSegments}..."
+        } else if (current.downloadedBytes > 0L) {
+            "Resuming download..."
+        } else {
+            "Retrying download..."
+        }
         val next = current.copy(
             status = if (current.streamUrl.isBlank()) DownloadStatus.RESOLVING else DownloadStatus.DOWNLOADING,
-            errorMessage = null
+            errorMessage = null,
+            statusNote = resumeNote
         )
         store.upsert(next)
-        launchDownloadJob(next, allowReSniffOn403 = true)
+        launchDownloadJob(next)
     }
 
     fun cancelOrDeleteDownload(downloadId: String) {
@@ -299,95 +320,146 @@ class DownloadEngine private constructor(context: Context) {
         store.remove(downloadId)
     }
 
-    private fun launchDownloadJob(initialItem: DownloadItem, allowReSniffOn403: Boolean) {
+    private fun launchDownloadJob(initialItem: DownloadItem) {
         DownloadForegroundService.startIfPermitted(appContext)
         val job = scope.launch {
             var current = initialItem
+            val failedProviders = linkedSetOf<String>()
+            var triedSameProviderRefresh = false
+
             try {
-                // Step 1: Resolve playable stream URL if missing
-                if (current.streamUrl.isBlank()) {
-                    current = current.copy(status = DownloadStatus.RESOLVING, errorMessage = null)
-                    store.upsert(current)
-                    val quality = StreamQuality.fromId(current.qualityId)
-                    val resolved = StreamSniffer.resolvePlayableStream(
-                        context = appContext,
-                        mediaKey = current.id,
-                        mediaType = current.mediaType,
-                        tmdbId = current.tmdbId,
-                        imdbId = current.imdbId,
-                        season = current.seasonNumber,
-                        episode = current.episodeNumber,
-                        preferredProviderId = current.providerId,
-                        targetQuality = quality
-                    )
-                    val info = resolved.getOrElse { err ->
-                        throw err
-                    }
-                    if (info.capturedSubtitles.isNotEmpty()) {
-                        val existingSubs = pendingCapturedSubs[current.id].orEmpty()
-                        pendingCapturedSubs[current.id] = (existingSubs + info.capturedSubtitles).distinctBy { it.url }
-                    }
-                    current = current.copy(
-                        providerId = info.providerId,
-                        streamUrl = info.url,
-                        headers = info.headers,
-                        isHls = info.isHls,
-                        status = DownloadStatus.DOWNLOADING,
-                        errorMessage = null
-                    )
-                    store.upsert(current)
-                }
+                while (true) {
+                    coroutineContext.ensureActive()
+                    if (pausedOrCanceledIds.contains(current.id)) return@launch
 
-                ensureActive()
+                    // Step 1: Resolve playable stream URL if missing
+                    if (current.streamUrl.isBlank()) {
+                        val quality = StreamQuality.fromId(current.qualityId)
+                        val targetProvider = if (current.providerId in failedProviders) {
+                            StreamProviders.nextFallback(current.providerId, failedProviders)
+                        } else {
+                            StreamProviders.findById(current.providerId)
+                        } ?: throw IOException("No remaining streaming servers available")
 
-                // Step 2: Execute either HLS or direct MP4 download
-                try {
-                    if (current.isHls || current.streamUrl.contains(".m3u8", ignoreCase = true)) {
-                        downloadHlsStream(current)
-                    } else {
-                        downloadDirectFile(current)
-                    }
-                } catch (httpErr: HttpExpiredException) {
-                    if (allowReSniffOn403 && !pausedOrCanceledIds.contains(current.id)) {
-                        // Stream URL expired/rejected: re-sniff fresh link once automatically
-                        val refreshed = current.copy(
-                            streamUrl = "",
-                            headers = emptyMap(),
+                        val resolvingNote = if (failedProviders.isNotEmpty()) {
+                            "Trying fallback server (${targetProvider.name})..."
+                        } else {
+                            "Finding stream on ${targetProvider.name}..."
+                        }
+                        current = current.copy(
+                            providerId = targetProvider.id,
                             status = DownloadStatus.RESOLVING,
-                            errorMessage = null
+                            errorMessage = null,
+                            statusNote = resolvingNote
                         )
-                        store.upsert(refreshed)
-                        val quality = StreamQuality.fromId(refreshed.qualityId)
+                        store.upsert(current)
+
                         val resolved = StreamSniffer.resolvePlayableStream(
                             context = appContext,
-                            mediaKey = refreshed.id,
-                            mediaType = refreshed.mediaType,
-                            tmdbId = refreshed.tmdbId,
-                            imdbId = refreshed.imdbId,
-                            season = refreshed.seasonNumber,
-                            episode = refreshed.episodeNumber,
-                            preferredProviderId = refreshed.providerId,
-                            targetQuality = quality
-                        ).getOrThrow()
-                        if (resolved.capturedSubtitles.isNotEmpty()) {
-                            val existingSubs = pendingCapturedSubs[refreshed.id].orEmpty()
-                            pendingCapturedSubs[refreshed.id] = (existingSubs + resolved.capturedSubtitles).distinctBy { it.url }
-                        }
-                        val ready = refreshed.copy(
-                            providerId = resolved.providerId,
-                            streamUrl = resolved.url,
-                            headers = resolved.headers,
-                            isHls = resolved.isHls,
-                            status = DownloadStatus.DOWNLOADING
+                            mediaKey = current.id,
+                            mediaType = current.mediaType,
+                            tmdbId = current.tmdbId,
+                            imdbId = current.imdbId,
+                            season = current.seasonNumber,
+                            episode = current.episodeNumber,
+                            preferredProviderId = targetProvider.id,
+                            targetQuality = quality,
+                            excludedProviderIds = failedProviders
                         )
-                        store.upsert(ready)
-                        if (ready.isHls || ready.streamUrl.contains(".m3u8", ignoreCase = true)) {
-                            downloadHlsStream(ready)
-                        } else {
-                            downloadDirectFile(ready)
+                        val info = resolved.getOrElse { err ->
+                            throw err
                         }
-                    } else {
-                        throw httpErr
+                        if (info.capturedSubtitles.isNotEmpty()) {
+                            val existingSubs = pendingCapturedSubs[current.id].orEmpty()
+                            pendingCapturedSubs[current.id] = (existingSubs + info.capturedSubtitles).distinctBy { it.url }
+                        }
+                        val switchedProvider = info.providerId != current.providerId
+                        if (switchedProvider) {
+                            clearHlsMediaFilesOnly(store.getItemDir(current.id))
+                            File(store.getRootDownloadsDir(), "${current.id}.mp4.part").delete()
+                        }
+                        current = current.copy(
+                            providerId = info.providerId,
+                            streamUrl = info.url,
+                            headers = info.headers,
+                            isHls = info.isHls,
+                            downloadedBytes = if (switchedProvider) 0L else current.downloadedBytes,
+                            totalBytes = if (switchedProvider) 0L else current.totalBytes,
+                            progressPercent = if (switchedProvider) 0 else current.progressPercent,
+                            completedSegments = if (switchedProvider) 0 else current.completedSegments,
+                            totalSegments = if (switchedProvider) 0 else current.totalSegments,
+                            status = DownloadStatus.DOWNLOADING,
+                            errorMessage = null,
+                            statusNote = "Downloading via ${StreamProviders.findById(info.providerId).name}..."
+                        )
+                        store.upsert(current)
+                    }
+
+                    coroutineContext.ensureActive()
+
+                    // Step 2: Execute either HLS or direct download, with automatic refresh & server fallback
+                    try {
+                        if (current.isHls || current.streamUrl.contains(".m3u8", ignoreCase = true)) {
+                            downloadHlsStream(current)
+                        } else {
+                            downloadDirectFile(current)
+                        }
+                        return@launch
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Throwable) {
+                        if (pausedOrCanceledIds.contains(current.id)) return@launch
+                        val latestSnapshot = store.findById(current.id) ?: current
+                        val hasExistingProgress = latestSnapshot.completedSegments > 0 || latestSnapshot.downloadedBytes > 0L
+
+                        // 2a. If link expired OR mid-stream failed after progress on this provider,
+                        //     refresh the SAME provider once first so partial segments can resume seamlessly.
+                        val shouldRefreshSameProvider = !triedSameProviderRefresh &&
+                            (err is HttpExpiredException || hasExistingProgress)
+                        if (shouldRefreshSameProvider) {
+                            triedSameProviderRefresh = true
+                            val sameProviderName = StreamProviders.findById(latestSnapshot.providerId).name
+                            current = latestSnapshot.copy(
+                                streamUrl = "",
+                                headers = emptyMap(),
+                                status = DownloadStatus.RESOLVING,
+                                errorMessage = null,
+                                statusNote = "Refreshing $sameProviderName stream link..."
+                            )
+                            store.upsert(current)
+                            continue
+                        }
+
+                        // 2b. Exclude this provider and fall back to another configured server
+                        //     among VidLink, VidFast, VidCore, and CineSrc.
+                        failedProviders.add(latestSnapshot.providerId)
+                        val nextProvider = StreamProviders.nextFallback(latestSnapshot.providerId, failedProviders)
+                        if (nextProvider != null) {
+                            // Clear mismatched segments from the failed server before switching servers
+                            clearHlsMediaFilesOnly(store.getItemDir(latestSnapshot.id))
+                            File(store.getRootDownloadsDir(), "${latestSnapshot.id}.mp4.part").delete()
+                            triedSameProviderRefresh = false
+
+                            val quality = StreamQuality.fromId(latestSnapshot.qualityId)
+                            current = latestSnapshot.copy(
+                                providerId = nextProvider.id,
+                                resolvedQualityLabel = if (quality == StreamQuality.AUTO) "Auto (Best)" else quality.label,
+                                streamUrl = "",
+                                headers = emptyMap(),
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                progressPercent = 0,
+                                completedSegments = 0,
+                                totalSegments = 0,
+                                status = DownloadStatus.RESOLVING,
+                                errorMessage = null,
+                                statusNote = "Switching server to ${nextProvider.name}..."
+                            )
+                            store.upsert(current)
+                            continue
+                        }
+
+                        throw err
                     }
                 }
             } catch (ce: CancellationException) {
@@ -395,7 +467,7 @@ class DownloadEngine private constructor(context: Context) {
                 if (!pausedOrCanceledIds.contains(current.id)) {
                     store.findById(current.id)?.let { latest ->
                         if (latest.status != DownloadStatus.PAUSED && latest.status != DownloadStatus.COMPLETED) {
-                            store.upsert(latest.copy(status = DownloadStatus.PAUSED))
+                            store.upsert(latest.copy(status = DownloadStatus.PAUSED, statusNote = null))
                         }
                     }
                 }
@@ -403,10 +475,20 @@ class DownloadEngine private constructor(context: Context) {
             } catch (err: Throwable) {
                 if (!pausedOrCanceledIds.contains(current.id)) {
                     val latest = store.findById(current.id) ?: current
+                    val reason = err.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "Download interrupted"
+                    val friendlyMsg = if (latest.completedSegments > 0 && latest.totalSegments > 0) {
+                        "$reason — tap Retry to resume (${latest.completedSegments}/${latest.totalSegments})"
+                    } else if (latest.downloadedBytes > 0L) {
+                        "$reason — tap Retry to resume"
+                    } else {
+                        "$reason — tap Retry"
+                    }
                     store.upsert(
                         latest.copy(
                             status = DownloadStatus.FAILED,
-                            errorMessage = err.localizedMessage ?: "Download interrupted — tap Retry"
+                            errorMessage = friendlyMsg,
+                            statusNote = null
                         )
                     )
                 }
@@ -426,16 +508,21 @@ class DownloadEngine private constructor(context: Context) {
         }
         val finalFile = File(rootDir, "${startItem.id}.$ext")
         val partFile = File(rootDir, "${startItem.id}.$ext.part")
+        val requestHeaders = normalizeRequestHeaders(
+            headers = startItem.headers,
+            targetUrl = startItem.streamUrl,
+            providerId = startItem.providerId
+        )
 
         var existingBytes = if (partFile.exists()) partFile.length() else 0L
         val reqBuilder = Request.Builder().url(startItem.streamUrl)
-        startItem.headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        requestHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
         }
 
         client.newCall(reqBuilder.build()).execute().use { response ->
-            if (response.code == 403 || response.code == 410 || response.code == 404) {
+            if (isExpiredHttpCode(response.code)) {
                 throw HttpExpiredException("Stream link expired (HTTP ${response.code})")
             }
             if (!response.isSuccessful && response.code != 416) {
@@ -467,7 +554,8 @@ class DownloadEngine private constructor(context: Context) {
                 downloadedBytes = downloaded,
                 totalBytes = totalBytes,
                 progressPercent = calcPercent(downloaded, totalBytes),
-                errorMessage = null
+                errorMessage = null,
+                statusNote = null
             )
             store.upsert(latestItem)
 
@@ -519,7 +607,8 @@ class DownloadEngine private constructor(context: Context) {
                     downloadedBytes = finalSize,
                     totalBytes = finalSize,
                     progressPercent = 100,
-                    errorMessage = null
+                    errorMessage = null,
+                    statusNote = null
                 )
             )
             store.upsertMediaSubtitleConfig(
@@ -534,30 +623,123 @@ class DownloadEngine private constructor(context: Context) {
     private suspend fun downloadHlsStream(startItem: DownloadItem) {
         val itemDir = store.getItemDir(startItem.id)
         val requestedQuality = StreamQuality.fromId(startItem.qualityId)
+        val baseHeaders = normalizeRequestHeaders(
+            headers = startItem.headers,
+            targetUrl = startItem.streamUrl,
+            providerId = startItem.providerId
+        )
 
-        var playlistUrl = startItem.streamUrl
-        var playlistText = fetchText(playlistUrl, startItem.headers)
-        var qualityLabel = startItem.resolvedQualityLabel
+        val masterUrl = startItem.streamUrl
+        val masterText = fetchTextWithRetry(masterUrl, baseHeaders)
         val hlsSubtitleTracks = mutableListOf<OfflineSubtitleTrack>()
 
-        // If Master Playlist, extract #EXT-X-MEDIA:TYPE=SUBTITLES and choose video variant
-        if (playlistText.contains("#EXT-X-STREAM-INF")) {
+        // If Master Playlist, extract subtitles and build ranked fallback list of quality variants
+        if (masterText.contains("#EXT-X-STREAM-INF")) {
             hlsSubtitleTracks.addAll(
                 extractAndDownloadHlsSubtitles(
-                    masterUrl = playlistUrl,
-                    masterText = playlistText,
-                    headers = startItem.headers,
+                    masterUrl = masterUrl,
+                    masterText = masterText,
+                    headers = baseHeaders,
                     downloadId = startItem.id
                 )
             )
-            val selected = selectBestHlsVariant(playlistUrl, playlistText, requestedQuality)
-            if (selected != null) {
-                playlistUrl = selected.url
-                qualityLabel = selected.label
-                playlistText = fetchText(playlistUrl, startItem.headers)
+            val variants = rankHlsVariants(masterUrl, masterText, requestedQuality)
+            if (variants.isEmpty()) {
+                val mediaItem = startItem.copy(headers = baseHeaders)
+                downloadSingleHlsVariant(
+                    itemDir = itemDir,
+                    playlistUrl = masterUrl,
+                    playlistText = masterText,
+                    qualityLabel = startItem.resolvedQualityLabel,
+                    startItem = mediaItem,
+                    headers = baseHeaders,
+                    hlsSubtitleTracks = hlsSubtitleTracks,
+                    clearMismatchedSegments = false
+                )
+                return
             }
-        }
 
+            var lastVariantError: Throwable? = null
+            for ((index, variant) in variants.withIndex()) {
+                coroutineContext.ensureActive()
+                val variantHeaders = normalizeRequestHeaders(
+                    headers = baseHeaders,
+                    targetUrl = variant.url,
+                    providerId = startItem.providerId
+                )
+                val isFallbackVariant = index > 0
+                val variantStartItem = if (isFallbackVariant) {
+                    // Switching quality on the same master playlist: discard partial segments from the failed quality
+                    clearHlsMediaFilesOnly(itemDir)
+                    val note = "Trying ${variant.label} quality..."
+                    startItem.copy(
+                        headers = variantHeaders,
+                        resolvedQualityLabel = variant.label,
+                        downloadedBytes = 0L,
+                        totalBytes = 0L,
+                        completedSegments = 0,
+                        totalSegments = 0,
+                        progressPercent = 0,
+                        status = DownloadStatus.DOWNLOADING,
+                        statusNote = note
+                    ).also { store.upsert(it) }
+                } else {
+                    startItem.copy(
+                        headers = variantHeaders,
+                        resolvedQualityLabel = variant.label
+                    )
+                }
+
+                try {
+                    val variantText = fetchTextWithRetry(variant.url, variantHeaders)
+                    downloadSingleHlsVariant(
+                        itemDir = itemDir,
+                        playlistUrl = variant.url,
+                        playlistText = variantText,
+                        qualityLabel = variant.label,
+                        startItem = variantStartItem,
+                        headers = variantHeaders,
+                        hlsSubtitleTracks = hlsSubtitleTracks,
+                        clearMismatchedSegments = isFallbackVariant
+                    )
+                    return
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    lastVariantError = err
+                    val snapshot = store.findById(startItem.id) ?: variantStartItem
+                    // If primary quality already saved partial segments and expired, bubble up once so
+                    // launchDownloadJob can refresh the same provider+quality and resume without losing segments.
+                    if (!isFallbackVariant && err is HttpExpiredException && snapshot.completedSegments > 0) {
+                        throw err
+                    }
+                }
+            }
+            throw lastVariantError ?: IOException("All stream quality variants failed")
+        } else {
+            downloadSingleHlsVariant(
+                itemDir = itemDir,
+                playlistUrl = masterUrl,
+                playlistText = masterText,
+                qualityLabel = startItem.resolvedQualityLabel,
+                startItem = startItem.copy(headers = baseHeaders),
+                headers = baseHeaders,
+                hlsSubtitleTracks = hlsSubtitleTracks,
+                clearMismatchedSegments = false
+            )
+        }
+    }
+
+    private suspend fun downloadSingleHlsVariant(
+        itemDir: File,
+        playlistUrl: String,
+        playlistText: String,
+        qualityLabel: String,
+        startItem: DownloadItem,
+        headers: Map<String, String>,
+        hlsSubtitleTracks: List<OfflineSubtitleTrack>,
+        clearMismatchedSegments: Boolean
+    ) {
         val lines = playlistText.lines()
         val rewrittenLines = mutableListOf<String>()
         val segmentTasks = mutableListOf<HlsAssetTask>()
@@ -607,10 +789,18 @@ class DownloadEngine private constructor(context: Context) {
             throw IOException("HLS playlist contained no playable video segments")
         }
 
+        // Only wipe existing segments if switching quality/server OR if a refreshed playlist has a completely different segment count
+        val existingSegCount = itemDir.listFiles()?.count { it.name.startsWith("seg_") && it.length() > 0L } ?: 0
+        if (clearMismatchedSegments || (existingSegCount > 0 && !shouldPreserveExistingSegments(startItem.totalSegments, mediaSegmentCount))) {
+            clearHlsMediaFilesOnly(itemDir)
+        }
+
         var downloadedBytes = segmentTasks.sumOf { task ->
             if (task.targetFile.exists()) task.targetFile.length() else 0L
         }
-        var completedCount = segmentTasks.count { it.isMediaSegment && it.targetFile.exists() && it.targetFile.length() > 0L }
+        var completedCount = segmentTasks.count {
+            it.isMediaSegment && it.targetFile.exists() && it.targetFile.length() > 0L
+        }
 
         var latestItem = startItem.copy(
             isHls = true,
@@ -620,18 +810,41 @@ class DownloadEngine private constructor(context: Context) {
             totalSegments = mediaSegmentCount,
             completedSegments = completedCount,
             progressPercent = ((completedCount * 100) / mediaSegmentCount).coerceIn(0, 99),
-            errorMessage = null
+            errorMessage = null,
+            statusNote = null
         )
         store.upsert(latestItem)
 
         var lastUiUpdateMs = 0L
+        var mediaSegmentCursor = 0
         for (task in segmentTasks) {
             coroutineContext.ensureActive()
+            if (task.isMediaSegment) {
+                mediaSegmentCursor++
+            }
             if (task.targetFile.exists() && task.targetFile.length() > 0L) {
                 continue
             }
 
-            val bytesWritten = downloadAssetFile(task.url, task.targetFile, startItem.headers)
+            val segLabel = if (task.isMediaSegment) {
+                "part $mediaSegmentCursor/$mediaSegmentCount"
+            } else {
+                "stream key"
+            }
+
+            val bytesWritten = downloadAssetFileWithRetry(
+                url = task.url,
+                target = task.targetFile,
+                headers = headers,
+                playlistUrl = playlistUrl,
+                segmentLabel = segLabel,
+                onRetryAttempt = { attempt, maxAttempts ->
+                    latestItem = latestItem.copy(
+                        statusNote = "Retrying $segLabel ($attempt/$maxAttempts)..."
+                    )
+                    store.upsert(latestItem)
+                }
+            )
             downloadedBytes += bytesWritten
             if (task.isMediaSegment) {
                 completedCount++
@@ -642,14 +855,15 @@ class DownloadEngine private constructor(context: Context) {
             val pct = ((completedCount * 100) / mediaSegmentCount).coerceIn(0, 99)
 
             val now = System.currentTimeMillis()
-            if (now - lastUiUpdateMs >= 260L || completedCount == mediaSegmentCount) {
+            if (now - lastUiUpdateMs >= 260L || completedCount == mediaSegmentCount || latestItem.statusNote != null) {
                 lastUiUpdateMs = now
                 latestItem = latestItem.copy(
                     downloadedBytes = downloadedBytes,
                     totalBytes = estimatedTotal,
                     completedSegments = completedCount,
                     totalSegments = mediaSegmentCount,
-                    progressPercent = pct
+                    progressPercent = pct,
+                    statusNote = null
                 )
                 store.upsert(latestItem)
             }
@@ -682,7 +896,8 @@ class DownloadEngine private constructor(context: Context) {
                 completedSegments = mediaSegmentCount,
                 totalSegments = mediaSegmentCount,
                 progressPercent = 100,
-                errorMessage = null
+                errorMessage = null,
+                statusNote = null
             )
         )
         store.upsertMediaSubtitleConfig(
@@ -691,6 +906,22 @@ class DownloadEngine private constructor(context: Context) {
                 selectedTrackId = existingConfig.selectedTrackId ?: primarySub?.id
             )
         )
+    }
+
+    private fun clearHlsMediaFilesOnly(itemDir: File) {
+        if (!itemDir.exists()) return
+        itemDir.listFiles()?.forEach { child ->
+            if (child.isFile && (
+                    child.name.startsWith("seg_") ||
+                        child.name.startsWith("key_") ||
+                        child.name.startsWith("init_") ||
+                        child.name == "index.m3u8" ||
+                        child.name.endsWith(".tmp")
+                    )
+            ) {
+                child.delete()
+            }
+        }
     }
 
     private fun resolveAndDownloadSubtitles(
@@ -722,7 +953,7 @@ class DownloadEngine private constructor(context: Context) {
         }.getOrDefault(preDownloadedTracks)
     }
 
-    private fun extractAndDownloadHlsSubtitles(
+    private suspend fun extractAndDownloadHlsSubtitles(
         masterUrl: String,
         masterText: String,
         headers: Map<String, String>,
@@ -731,19 +962,19 @@ class DownloadEngine private constructor(context: Context) {
         val out = mutableListOf<OfflineSubtitleTrack>()
         val subDir = store.getSubtitlesDir(downloadId)
         var idx = 1
-        masterText.lines().forEach { rawLine ->
-            if (out.size >= 4) return@forEach
+        for (rawLine in masterText.lines()) {
+            if (out.size >= 4) break
             val line = rawLine.trim()
-            if (!line.startsWith("#EXT-X-MEDIA", ignoreCase = true)) return@forEach
-            if (!line.contains("TYPE=SUBTITLES", ignoreCase = true)) return@forEach
-            val uriAttr = extractQuotedAttr(line, "URI") ?: return@forEach
+            if (!line.startsWith("#EXT-X-MEDIA", ignoreCase = true)) continue
+            if (!line.contains("TYPE=SUBTITLES", ignoreCase = true)) continue
+            val uriAttr = extractQuotedAttr(line, "URI") ?: continue
             val lang = extractQuotedAttr(line, "LANGUAGE")?.lowercase().orEmpty().ifBlank { "en" }
             val name = extractQuotedAttr(line, "NAME")?.ifBlank { null }
                 ?: SubtitleFetcher.languageNameFor(lang)
             val subPlaylistUrl = resolveUrl(masterUrl, uriAttr)
 
             runCatching {
-                val body = fetchText(subPlaylistUrl, headers)
+                val body = fetchTextWithRetry(subPlaylistUrl, headers)
                 val vttText = if (body.contains("#EXTM3U")) {
                     val segUrls = body.lines()
                         .map { it.trim() }
@@ -751,8 +982,8 @@ class DownloadEngine private constructor(context: Context) {
                         .map { resolveUrl(subPlaylistUrl, it) }
                     if (segUrls.isEmpty()) return@runCatching
                     val merged = StringBuilder("WEBVTT\n\n")
-                    segUrls.forEach { segUrl ->
-                        val chunk = fetchText(segUrl, headers)
+                    for (segUrl in segUrls) {
+                        val chunk = fetchTextWithRetry(segUrl, headers)
                             .removePrefix("\uFEFF")
                             .replace(Regex("^WEBVTT[^\\n]*\\n+", RegexOption.IGNORE_CASE), "")
                         merged.append(chunk).append("\n\n")
@@ -784,59 +1015,147 @@ class DownloadEngine private constructor(context: Context) {
         return out
     }
 
-    private fun fetchText(url: String, headers: Map<String, String>): String {
-        val reqBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.code == 403 || resp.code == 410 || resp.code == 404) {
-                throw HttpExpiredException("Playlist link expired (HTTP ${resp.code})")
-            }
-            if (!resp.isSuccessful) {
-                throw IOException("Failed to fetch playlist (HTTP ${resp.code})")
-            }
-            return resp.body?.string() ?: throw IOException("Empty playlist body")
-        }
-    }
-
-    private fun downloadAssetFile(
+    private suspend fun fetchTextWithRetry(
         url: String,
-        target: File,
-        headers: Map<String, String>
-    ): Long {
-        val temp = File(target.parentFile, "${target.name}.tmp")
-        val reqBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.code == 403 || resp.code == 410) {
-                throw HttpExpiredException("Segment expired (HTTP ${resp.code})")
-            }
-            if (!resp.isSuccessful) {
-                throw IOException("Segment download failed (HTTP ${resp.code})")
-            }
-            val body = resp.body ?: throw IOException("Empty segment body")
-            var written = 0L
-            body.byteStream().use { input ->
-                FileOutputStream(temp).use { output ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read == -1) break
-                        output.write(buf, 0, read)
-                        written += read
+        headers: Map<String, String>,
+        maxAttempts: Int = 3
+    ): String {
+        var activeHeaders = headers
+        var lastError: Throwable? = null
+        var triedPlaylistReferer = false
+
+        for (attempt in 1..maxAttempts) {
+            coroutineContext.ensureActive()
+            try {
+                val reqBuilder = Request.Builder().url(url)
+                activeHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 403 && !triedPlaylistReferer) {
+                        val altHeaders = withOriginReferer(activeHeaders, url)
+                        if (altHeaders != activeHeaders) {
+                            triedPlaylistReferer = true
+                            activeHeaders = altHeaders
+                            throw RetryableHeaderException("HTTP 403; retrying with stream host Referer")
+                        }
                     }
-                    output.flush()
+                    if (isExpiredHttpCode(resp.code)) {
+                        throw HttpExpiredException("Playlist link expired (HTTP ${resp.code})")
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IOException("Failed to fetch playlist (HTTP ${resp.code})")
+                    }
+                    return resp.body?.string() ?: throw IOException("Empty playlist body")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (expired: HttpExpiredException) {
+                throw expired
+            } catch (err: Throwable) {
+                lastError = err
+                if (attempt < maxAttempts) {
+                    delay(backoffDelayForAttemptMs(attempt))
                 }
             }
-            if (target.exists()) target.delete()
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
-            return written
         }
+        throw lastError ?: IOException("Failed to fetch playlist")
     }
 
-    private data class HlsVariant(
+    private suspend fun downloadAssetFileWithRetry(
+        url: String,
+        target: File,
+        headers: Map<String, String>,
+        playlistUrl: String,
+        segmentLabel: String,
+        onRetryAttempt: (attempt: Int, maxAttempts: Int) -> Unit
+    ): Long {
+        val temp = File(target.parentFile, "${target.name}.tmp")
+        var activeHeaders = headers
+        var triedPlaylistReferer = false
+        var lastError: Throwable? = null
+
+        for (attempt in 1..MAX_SEGMENT_ATTEMPTS) {
+            coroutineContext.ensureActive()
+            if (attempt > 1) {
+                onRetryAttempt(attempt, MAX_SEGMENT_ATTEMPTS)
+            }
+            if (temp.exists()) temp.delete()
+
+            try {
+                val reqBuilder = Request.Builder().url(url)
+                activeHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 403 && !triedPlaylistReferer) {
+                        val altHeaders = withOriginReferer(activeHeaders, playlistUrl)
+                        if (altHeaders != activeHeaders) {
+                            triedPlaylistReferer = true
+                            activeHeaders = altHeaders
+                            throw RetryableSegmentException("HTTP 403; switching to playlist Referer")
+                        }
+                    }
+
+                    if (isExpiredHttpCode(resp.code)) {
+                        // Allow one quick retry on 403/404 in case of transient CDN edge hiccup; fail expired on second hit
+                        if (attempt >= 2 || resp.code == 410) {
+                            throw HttpExpiredException("Segment expired (HTTP ${resp.code})")
+                        }
+                        throw RetryableSegmentException("HTTP ${resp.code}")
+                    }
+
+                    if (!resp.isSuccessful) {
+                        if (isRetryableHttpCode(resp.code) && attempt < MAX_SEGMENT_ATTEMPTS) {
+                            throw RetryableSegmentException("HTTP ${resp.code}")
+                        }
+                        throw IOException("Segment download failed (HTTP ${resp.code})")
+                    }
+
+                    val body = resp.body ?: throw RetryableSegmentException("Empty segment body")
+                    var written = 0L
+                    body.byteStream().use { input ->
+                        FileOutputStream(temp).use { output ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                output.write(buf, 0, read)
+                                written += read
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    if (written <= 0L) {
+                        throw RetryableSegmentException("Segment returned 0 bytes")
+                    }
+
+                    if (target.exists()) target.delete()
+                    if (!temp.renameTo(target)) {
+                        temp.copyTo(target, overwrite = true)
+                        temp.delete()
+                    }
+                    return written
+                }
+            } catch (ce: CancellationException) {
+                if (temp.exists()) temp.delete()
+                throw ce
+            } catch (expired: HttpExpiredException) {
+                if (temp.exists()) temp.delete()
+                throw expired
+            } catch (err: Throwable) {
+                if (temp.exists()) temp.delete()
+                lastError = err
+                if (attempt < MAX_SEGMENT_ATTEMPTS) {
+                    delay(backoffDelayForAttemptMs(attempt))
+                }
+            }
+        }
+
+        val reason = lastError?.localizedMessage?.takeIf { it.isNotBlank() } ?: "network error"
+        throw SegmentDownloadFailedException("Segment download failed ($segmentLabel: $reason)")
+    }
+
+    data class HlsVariant(
         val url: String,
         val heightPx: Int,
         val bandwidth: Long,
@@ -850,58 +1169,9 @@ class DownloadEngine private constructor(context: Context) {
     )
 
     private class HttpExpiredException(message: String) : IOException(message)
-
-    private fun selectBestHlsVariant(
-        masterUrl: String,
-        masterText: String,
-        requestedQuality: StreamQuality
-    ): HlsVariant? {
-        val lines = masterText.lines()
-        val variants = mutableListOf<HlsVariant>()
-        for (i in lines.indices) {
-            val line = lines[i].trim()
-            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                val nextUriLine = lines.drop(i + 1).firstOrNull {
-                    val t = it.trim()
-                    t.isNotEmpty() && !t.startsWith("#")
-                }?.trim() ?: continue
-
-                val resMatch = Regex("RESOLUTION=\\d+x(\\d+)", RegexOption.IGNORE_CASE).find(line)
-                val height = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                val bwMatch = Regex("BANDWIDTH=(\\d+)", RegexOption.IGNORE_CASE).find(line)
-                val bandwidth = bwMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                val label = if (height > 0) "${height}p" else if (requestedQuality != StreamQuality.AUTO) requestedQuality.label else "Auto"
-                variants.add(
-                    HlsVariant(
-                        url = resolveUrl(masterUrl, nextUriLine),
-                        heightPx = height,
-                        bandwidth = bandwidth,
-                        label = label
-                    )
-                )
-            }
-        }
-        if (variants.isEmpty()) return null
-
-        return if (requestedQuality == StreamQuality.AUTO || requestedQuality.heightPx <= 0) {
-            variants.maxWithOrNull(compareBy<HlsVariant> { it.heightPx }.thenBy { it.bandwidth })
-        } else {
-            val targetH = requestedQuality.heightPx
-            val withResolution = variants.filter { it.heightPx > 0 }
-            if (withResolution.isNotEmpty()) {
-                withResolution.minByOrNull { abs(it.heightPx - targetH) }
-            } else {
-                when (requestedQuality) {
-                    StreamQuality.Q480 -> variants.minByOrNull { it.bandwidth }
-                    StreamQuality.Q1080 -> variants.maxByOrNull { it.bandwidth }
-                    else -> variants.sortedBy { it.bandwidth }[variants.size / 2]
-                }
-            }
-        }
-    }
-
-    private fun resolveUrl(baseUrl: String, relative: String): String =
-        runCatching { URI(baseUrl).resolve(relative).toString() }.getOrDefault(relative)
+    private class RetryableSegmentException(message: String) : IOException(message)
+    private class RetryableHeaderException(message: String) : IOException(message)
+    private class SegmentDownloadFailedException(message: String) : IOException(message)
 
     private fun extractQuotedAttr(line: String, attrName: String): String? {
         val regex = Regex("$attrName=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
@@ -929,12 +1199,151 @@ class DownloadEngine private constructor(context: Context) {
     }
 
     companion object {
+        const val MAX_SEGMENT_ATTEMPTS = 5
+
         @Volatile
         private var instance: DownloadEngine? = null
 
         fun getInstance(context: Context): DownloadEngine {
             return instance ?: synchronized(this) {
                 instance ?: DownloadEngine(context.applicationContext).also { instance = it }
+            }
+        }
+
+        fun backoffDelayForAttemptMs(attempt: Int): Long = when (attempt) {
+            1 -> 600L
+            2 -> 1200L
+            3 -> 2400L
+            else -> 4000L
+        }
+
+        fun isExpiredHttpCode(code: Int): Boolean =
+            code == 401 || code == 403 || code == 404 || code == 410
+
+        fun isRetryableHttpCode(code: Int): Boolean =
+            code == 408 || code == 425 || code == 429 || code in 500..599
+
+        fun shouldPreserveExistingSegments(previousTotalSegments: Int, newTotalSegments: Int): Boolean {
+            if (previousTotalSegments <= 0) return true
+            if (newTotalSegments <= 0) return false
+            return abs(previousTotalSegments - newTotalSegments) <= 2
+        }
+
+        fun normalizeRequestHeaders(
+            headers: Map<String, String>,
+            targetUrl: String,
+            providerId: String
+        ): Map<String, String> {
+            fun getIgnoreCase(key: String): String? =
+                headers.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+                    ?.value
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+
+            val provider = StreamProviders.findById(providerId)
+            val fallbackReferer = "https://${provider.primaryDomain}/"
+            val referer = getIgnoreCase("Referer") ?: fallbackReferer
+            val origin = getIgnoreCase("Origin") ?: extractSchemeHost(referer) ?: extractSchemeHost(targetUrl) ?: "https://${provider.primaryDomain}"
+            val userAgent = getIgnoreCase("User-Agent") ?: StreamSniffer.DEFAULT_BROWSER_USER_AGENT
+            val accept = getIgnoreCase("Accept") ?: "*/*"
+
+            return buildMap {
+                headers.forEach { (k, v) ->
+                    if (v.isNotBlank() &&
+                        !k.equals("User-Agent", ignoreCase = true) &&
+                        !k.equals("Referer", ignoreCase = true) &&
+                        !k.equals("Origin", ignoreCase = true) &&
+                        !k.equals("Accept", ignoreCase = true)
+                    ) {
+                        put(k, v)
+                    }
+                }
+                put("User-Agent", userAgent)
+                put("Referer", referer)
+                put("Origin", origin)
+                put("Accept", accept)
+            }
+        }
+
+        fun withOriginReferer(headers: Map<String, String>, url: String): Map<String, String> {
+            val origin = extractSchemeHost(url) ?: return headers
+            val referer = "$origin/"
+            val currentRef = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            if (currentRef == referer) return headers
+            return headers.toMutableMap().apply {
+                entries.removeAll { it.key.equals("Referer", ignoreCase = true) || it.key.equals("Origin", ignoreCase = true) }
+                put("Referer", referer)
+                put("Origin", origin)
+            }
+        }
+
+        private fun extractSchemeHost(url: String): String? = runCatching {
+            val uri = URI(url)
+            val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val authority = uri.rawAuthority?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            "$scheme://$authority"
+        }.getOrNull()
+
+        fun resolveUrl(baseUrl: String, relative: String): String =
+            runCatching { URI(baseUrl).resolve(relative).toString() }.getOrDefault(relative)
+
+        fun rankHlsVariants(
+            masterUrl: String,
+            masterText: String,
+            requestedQuality: StreamQuality
+        ): List<HlsVariant> {
+            val lines = masterText.lines()
+            val variants = mutableListOf<HlsVariant>()
+            for (i in lines.indices) {
+                val line = lines[i].trim()
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    val nextUriLine = lines.drop(i + 1).firstOrNull {
+                        val t = it.trim()
+                        t.isNotEmpty() && !t.startsWith("#")
+                    }?.trim() ?: continue
+
+                    val resMatch = Regex("RESOLUTION=\\d+x(\\d+)", RegexOption.IGNORE_CASE).find(line)
+                    val height = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    val bwMatch = Regex("BANDWIDTH=(\\d+)", RegexOption.IGNORE_CASE).find(line)
+                    val bandwidth = bwMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val label = if (height > 0) "${height}p" else if (requestedQuality != StreamQuality.AUTO) requestedQuality.label else "Auto"
+                    variants.add(
+                        HlsVariant(
+                            url = resolveUrl(masterUrl, nextUriLine),
+                            heightPx = height,
+                            bandwidth = bandwidth,
+                            label = label
+                        )
+                    )
+                }
+            }
+            if (variants.isEmpty()) return emptyList()
+
+            val unique = variants.distinctBy { it.url }
+            return if (requestedQuality == StreamQuality.AUTO || requestedQuality.heightPx <= 0) {
+                unique.sortedWith(
+                    compareByDescending<HlsVariant> { it.heightPx }.thenByDescending { it.bandwidth }
+                )
+            } else {
+                val targetH = requestedQuality.heightPx
+                val withResolution = unique.filter { it.heightPx > 0 }
+                if (withResolution.isNotEmpty()) {
+                    unique.sortedWith(
+                        compareBy<HlsVariant> {
+                            if (it.heightPx > 0) abs(it.heightPx - targetH) else Int.MAX_VALUE / 2
+                        }.thenByDescending { it.bandwidth }
+                    )
+                } else {
+                    when (requestedQuality) {
+                        StreamQuality.Q480 -> unique.sortedBy { it.bandwidth }
+                        StreamQuality.Q1080 -> unique.sortedByDescending { it.bandwidth }
+                        else -> {
+                            val byBw = unique.sortedBy { it.bandwidth }
+                            val mid = byBw[byBw.size / 2]
+                            listOf(mid) + byBw.filter { it.url != mid.url }
+                        }
+                    }
+                }
             }
         }
     }

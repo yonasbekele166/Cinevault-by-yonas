@@ -388,7 +388,7 @@ private fun ActiveDownloadCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (item.isTv) "${item.displaySubtitle} • ${item.resolvedQualityLabel}" else "${item.resolvedQualityLabel} • $providerName",
+                    text = if (item.isTv) "${item.displaySubtitle} • ${item.resolvedQualityLabel} • $providerName" else "${item.resolvedQualityLabel} • $providerName",
                     style = MaterialTheme.typography.labelMedium,
                     color = CinemaGold,
                     maxLines = 1,
@@ -396,7 +396,7 @@ private fun ActiveDownloadCard(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
 
-                if (item.status == DownloadStatus.RESOLVING || (item.status == DownloadStatus.DOWNLOADING && item.progressPercent <= 0)) {
+                if (item.progressPercent <= 0 && (item.status == DownloadStatus.RESOLVING || item.status == DownloadStatus.DOWNLOADING)) {
                     LinearProgressIndicator(
                         color = statusColor,
                         trackColor = Color.White.copy(alpha = 0.14f),
@@ -418,19 +418,45 @@ private fun ActiveDownloadCard(
                 }
 
                 Spacer(modifier = Modifier.height(5.dp))
+                val hasSavedProgress = item.downloadedBytes > 0L || item.completedSegments > 0
+                val statusDetailText = when {
+                    item.status == DownloadStatus.FAILED -> {
+                        item.errorMessage ?: "Download interrupted — tap Retry"
+                    }
+                    !item.statusNote.isNullOrBlank() && hasSavedProgress -> {
+                        "${item.statusNote} • ${item.formattedProgress}"
+                    }
+                    !item.statusNote.isNullOrBlank() -> {
+                        item.statusNote
+                    }
+                    else -> {
+                        "${item.status.label} • ${item.formattedProgress}"
+                    }
+                }
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = item.errorMessage?.takeIf { item.status == DownloadStatus.FAILED }
-                            ?: "${item.status.label} • ${item.formattedProgress}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (item.status == DownloadStatus.FAILED) CinemaCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = statusDetailText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (item.status == DownloadStatus.FAILED) CinemaCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (item.status == DownloadStatus.FAILED && hasSavedProgress) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Saved: ${item.formattedProgress}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CinemaGold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "${item.progressPercent}%",

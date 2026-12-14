@@ -38,6 +38,9 @@ object StreamSniffer {
         ".ts", ".m4s", ".aac", ".key", ".html", ".php"
     )
 
+    const val DEFAULT_BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
     private val EXCLUDED_KEYWORDS = listOf(
         "doubleclick", "googlesyndication", "adsterra", "popads", "propeller",
         "exoclick", "analytics", "favicon", "thumbnail", "preview", "trailer",
@@ -190,17 +193,25 @@ object StreamSniffer {
         episode: Int,
         preferredProviderId: String,
         targetQuality: StreamQuality,
-        cachedStream: CapturedStreamInfo? = null
+        cachedStream: CapturedStreamInfo? = null,
+        excludedProviderIds: Set<String> = emptySet()
     ): Result<CapturedStreamInfo> {
-        if (cachedStream != null && isPlayableStreamUrl(cachedStream.url)) {
+        if (cachedStream != null &&
+            cachedStream.providerId !in excludedProviderIds &&
+            isPlayableStreamUrl(cachedStream.url)
+        ) {
             return Result.success(cachedStream)
         }
 
         val orderedProviders = buildList {
             val primary = StreamProviders.findById(preferredProviderId)
-            add(primary)
+            if (primary.id !in excludedProviderIds) {
+                add(primary)
+            }
             StreamProviders.providers.forEach { provider ->
-                if (provider.id != primary.id) add(provider)
+                if (provider.id != primary.id && provider.id !in excludedProviderIds) {
+                    add(provider)
+                }
             }
         }
 
@@ -290,12 +301,24 @@ object StreamSniffer {
                     settings.setSupportMultipleWindows(true)
                     settings.javaScriptCanOpenWindowsAutomatically = false
 
-                    val ua = settings.userAgentString
+                    val ua = settings.userAgentString?.takeIf { it.isNotBlank() }
+                        ?: DEFAULT_BROWSER_USER_AGENT
                     val embedUri = runCatching { Uri.parse(embedUrl) }.getOrNull()
                     val defaultOrigin = if (embedUri?.scheme != null && embedUri.host != null) {
                         "${embedUri.scheme}://${embedUri.host}"
                     } else {
                         "https://${provider.primaryDomain}"
+                    }
+
+                    fun headerIgnoreCase(headers: Map<String, String>, name: String): String? =
+                        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+                            ?.value
+                            ?.takeIf { it.isNotBlank() }
+
+                    fun buildStreamHeaders(requestHeaders: Map<String, String>): Map<String, String> = buildMap {
+                        put("User-Agent", headerIgnoreCase(requestHeaders, "User-Agent") ?: ua)
+                        put("Referer", headerIgnoreCase(requestHeaders, "Referer") ?: embedUrl)
+                        put("Origin", headerIgnoreCase(requestHeaders, "Origin") ?: defaultOrigin)
                     }
 
                     fun recordSubtitleCandidate(
@@ -304,17 +327,13 @@ object StreamSniffer {
                         lang: String,
                         requestHeaders: Map<String, String>
                     ) {
-                        if (!isSubtitleUrl(url, requestHeaders["Accept"])) return
+                        if (!isSubtitleUrl(url, headerIgnoreCase(requestHeaders, "Accept"))) return
                         val (inferredLang, inferredLabel) = inferSubtitleLabelFromUrl(url)
                         val resolvedLang = lang.trim().lowercase().ifBlank { inferredLang }
                         val resolvedLabel = label.trim().ifBlank {
                             if (lang.isNotBlank()) SubtitleFetcher.languageNameFor(lang) else inferredLabel
                         }
-                        val mergedHeaders = buildMap {
-                            put("User-Agent", requestHeaders["User-Agent"] ?: ua)
-                            put("Referer", requestHeaders["Referer"] ?: embedUrl)
-                            put("Origin", requestHeaders["Origin"] ?: defaultOrigin)
-                        }
+                        val mergedHeaders = buildStreamHeaders(requestHeaders)
                         synchronized(capturedSubs) {
                             if (capturedSubs.none { it.url == url }) {
                                 capturedSubs.add(
@@ -332,16 +351,13 @@ object StreamSniffer {
                     }
 
                     fun recordCandidate(url: String, requestHeaders: Map<String, String>) {
-                        if (isSubtitleUrl(url, requestHeaders["Accept"])) {
+                        val acceptHeader = headerIgnoreCase(requestHeaders, "Accept")
+                        if (isSubtitleUrl(url, acceptHeader)) {
                             recordSubtitleCandidate(url, "", "", requestHeaders)
                             return
                         }
-                        if (!isPlayableStreamUrl(url, requestHeaders["Accept"])) return
-                        val mergedHeaders = buildMap {
-                            put("User-Agent", requestHeaders["User-Agent"] ?: ua)
-                            put("Referer", requestHeaders["Referer"] ?: embedUrl)
-                            put("Origin", requestHeaders["Origin"] ?: defaultOrigin)
-                        }
+                        if (!isPlayableStreamUrl(url, acceptHeader)) return
+                        val mergedHeaders = buildStreamHeaders(requestHeaders)
                         val candidate = CapturedStreamInfo(
                             mediaKey = mediaKey,
                             providerId = provider.id,

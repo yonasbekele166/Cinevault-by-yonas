@@ -7,6 +7,7 @@ import com.example.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import com.squareup.moshi.Moshi
@@ -59,14 +60,15 @@ object AppUpdateService {
             }
             info.versionName
         }.getOrNull()
-        return pkgVersion?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME.ifBlank { "1.0.0" }
+        return pkgVersion?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME.ifBlank { "1.0.2" }
     }
 
     fun formatDisplayVersion(rawVersion: String): String {
         val cleaned = rawVersion.trim().removePrefix("v").removePrefix("V")
             .substringBefore('-')
             .substringBefore('+')
-            .ifBlank { "1.0.0" }
+            .substringBefore(' ')
+            .ifBlank { "1.0.2" }
         val parts = cleaned.split('.').toMutableList()
         while (parts.size < 3) {
             parts.add("0")
@@ -94,10 +96,11 @@ object AppUpdateService {
             .removePrefix("V")
             .substringBefore('-')
             .substringBefore('+')
+            .substringBefore(' ')
             .trim()
         if (normalized.isEmpty()) return emptyList()
         return normalized.split('.')
-            .mapNotNull { seg -> seg.filter { it.isDigit() }.toIntOrNull() }
+            .mapNotNull { seg -> seg.trim().takeWhile { it.isDigit() }.toIntOrNull() }
     }
 
     fun parseVersionJson(rawJson: String, currentVersion: String): AppUpdateInfo? {
@@ -200,8 +203,10 @@ object AppUpdateService {
             val currentVersion = getInstalledVersion(context)
             val request = Request.Builder()
                 .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
                 .header("Accept", "application/json")
                 .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
                 .build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@withContext null
