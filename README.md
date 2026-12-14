@@ -29,9 +29,9 @@ Instead, you can build the `.apk` directly with **Gradle**, **Android Studio**, 
 2. In your GitHub repo, go to **Settings → Secrets and variables → Actions → New repository secret**:
    - Name: `TMDB_API_KEY`
    - Value: your TMDb API key
-   - *(Optional, to sign every release with your own persistent key instead of a CI upload key)*: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`
+   - `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` for the persistent release signing key (base64-encoded keystore; its key alias must be `upload`). These are required so releases install and update consistently.
 3. Every push to `main`/`master`, version tag push (`v1.0.2`), or manual **Actions → Build & Release Android APK → Run workflow** runs unit tests and automatically builds `CineVault.v<version>.apk`, `CineVault-release.apk`, and `CineVault-debug.apk`.
-4. Download **`CineVault.v1.0.2.apk`** or **`CineVault-release.apk`** directly from your repo's **Releases** page (or from the workflow run's **Artifacts** tab) and install it on your Android device. (Ensure **Settings → Actions → General → Workflow permissions** is set to **Read and write permissions** so the release step can publish APKs.)
+4. Download **`CineVault.v1.0.2.apk`** or **`CineVault-release.apk`** directly from your repo's **Releases** page (or from the workflow run's **Artifacts** tab) and install it on your Android device. (Ensure **Settings → Actions → General → Workflow permissions** is set to **Read and write permissions** so the release step can publish APKs.) Releases require both TMDb and persistent signing secrets; pull requests use the example environment and do not publish.
 
 ---
 
@@ -39,7 +39,7 @@ Instead, you can build the `.apk` directly with **Gradle**, **Android Studio**, 
 
 ### Prerequisites
 - JDK 21+
-- Android SDK (API 36 / `platforms;android-36.1`, `build-tools;36.0.0`) / Android Studio
+- Android SDK (API 36.1 / `platforms;android-36.1`, `build-tools;36.0.0`) / Android Studio
 
 ### Steps
 1. **Restore the debug signing keystore** (required once after cloning from GitHub):

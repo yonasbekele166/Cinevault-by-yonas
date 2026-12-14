@@ -31,7 +31,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK & install SDK 36
+      - name: Set up Android SDK & install SDK 36.1
         shell: bash
         run: |
           set -euo pipefail
@@ -64,7 +64,7 @@ jobs:
           printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n84831b9409646a918e30573bab4c9c91346d8abd\n' | $RUN_AS tee -a "$SDK_DIR/licenses/android-sdk-license" >/dev/null
           yes | $RUN_AS "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
 
-          $RUN_AS "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          $RUN_AS "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0"
 
           if [ -n "$RUN_AS" ]; then
             $RUN_AS chmod a+rwx "$SDK_DIR" || true
@@ -78,6 +78,23 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate release configuration
+        if: github.event_name != 'pull_request'
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$TMDB_API_KEY" ] || [ "$TMDB_API_KEY" = "MY_TMDB_API_KEY" ]; then
+            echo "::error::Set the TMDB_API_KEY repository secret before publishing a release."
+            exit 1
+          fi
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Set KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD to a persistent release keystore before publishing. Temporary signing keys prevent app updates."
+            exit 1
+          fi
 
       - name: Restore debug keystore
         run: |
@@ -107,10 +124,10 @@ jobs:
             --tests "com.example.DownloadEngineHelpersTest" \
             --tests "com.example.AudioBoostMathTest" \
             --tests "com.example.SubtitleParserTest" \
-            --no-daemon --stacktrace
+            --no-daemon --no-configuration-cache --stacktrace
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug -PversionCode="$GITHUB_RUN_NUMBER" --no-daemon --no-configuration-cache --stacktrace
 
       - name: Build Signed Release APK
         env:
@@ -118,26 +135,12 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "Using repository release signing keystore."
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > /tmp/release-keystore.jks
-            KEYSTORE_PATH=/tmp/release-keystore.jks ./gradlew assembleRelease --no-daemon --stacktrace
-            rm -f /tmp/release-keystore.jks
-          else
-            echo "KEYSTORE secrets not set; generating temporary CI upload keystore for signed release APK."
-            CI_PASS="cinevault_$(date +%s)"
-            keytool -genkeypair -v \
-              -keystore /tmp/ci-upload-key.jks \
-              -alias upload \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$CI_PASS" \
-              -keypass "$CI_PASS" \
-              -dname "CN=CineVault, OU=Mobile, O=CineVault, L=City, S=State, C=US"
-            KEYSTORE_PATH=/tmp/ci-upload-key.jks STORE_PASSWORD="$CI_PASS" KEY_PASSWORD="$CI_PASS" ./gradlew assembleRelease --no-daemon --stacktrace
-            rm -f /tmp/ci-upload-key.jks
-          fi
+          trap 'rm -f /tmp/release-keystore.jks' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > /tmp/release-keystore.jks
+          keytool -list -keystore /tmp/release-keystore.jks -alias upload -storepass "$STORE_PASSWORD" >/dev/null
+          KEYSTORE_PATH=/tmp/release-keystore.jks ./gradlew assembleRelease \
+            -PversionCode="$GITHUB_RUN_NUMBER" \
+            --no-daemon --no-configuration-cache --stacktrace
 
       - name: Stage APK outputs
         shell: bash

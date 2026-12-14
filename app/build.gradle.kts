@@ -16,7 +16,7 @@ android {
     applicationId = "com.aistudio.cinevault.mrxkqp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 2
+    versionCode = providers.gradleProperty("versionCode").getOrElse("2").toInt()
     versionName = "1.0.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
